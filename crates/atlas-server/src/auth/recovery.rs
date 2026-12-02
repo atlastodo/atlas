@@ -110,7 +110,7 @@ pub fn issue_challenge(
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret)?,
     )?;
     let nonce = nonce_mac(secret, &token).finalize().into_bytes();
     let sealed = seal(recipient, &nonce);
@@ -132,7 +132,7 @@ pub fn verify_challenge(secret: &[u8], token: &str) -> Option<ChallengeClaims> {
     validation.set_required_spec_claims(&["exp", "aud"]);
     jsonwebtoken::decode::<ChallengeClaims>(
         token,
-        &jsonwebtoken::DecodingKey::from_secret(secret),
+        &jsonwebtoken::DecodingKey::from_secret(secret).ok()?,
         &validation,
     )
     .ok()
