@@ -64,7 +64,7 @@ pub fn issue_access_token_of_kind(
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret)?,
     )
 }
 
@@ -77,7 +77,7 @@ pub fn verify_access_token(
     validation.leeway = 0;
     let data = jsonwebtoken::decode::<AccessClaims>(
         token,
-        &jsonwebtoken::DecodingKey::from_secret(secret),
+        &jsonwebtoken::DecodingKey::from_secret(secret)?,
         &validation,
     )?;
     Ok(data.claims)
@@ -162,7 +162,7 @@ mod tests {
                 iat,
                 exp: iat + 900,
             },
-            &jsonwebtoken::EncodingKey::from_secret(SECRET),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET).unwrap(),
         )
         .unwrap();
         let decoded = verify_access_token(&token, SECRET).unwrap();
