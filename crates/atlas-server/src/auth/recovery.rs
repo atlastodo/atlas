@@ -249,7 +249,7 @@ fn seal_key(shared: &[u8; 32]) -> [u8; 32] {
 }
 
 fn hkdf32(ikm: &[u8], info: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
+    let mut key: [u8; 32] = rand::random();
     Hkdf::<Sha256>::new(None, ikm)
         .expand(info, &mut key)
         .expect("32 bytes is a valid HKDF-SHA256 output length");
@@ -259,8 +259,7 @@ fn hkdf32(ikm: &[u8], info: &[u8]) -> [u8; 32] {
 /// The client's `sealKeyPq`: X-Wing, then HKDF-SHA256 (`atlas-seal-v2`) to an AES-256-GCM key.
 pub fn seal_pq(recipient: &x_wing::EncapsulationKey, plaintext: &[u8]) -> PqSealedKey {
     use x_wing::Encapsulate;
-    let mut iv = [0u8; IV_LEN];
-    rand::rng().fill_bytes(&mut iv);
+    let iv: [u8; IV_LEN] = rand::random();
     let (ct, shared) = recipient.encapsulate_with_rng(&mut rand::rng());
     seal_pq_with(ct.as_slice(), shared.as_slice(), plaintext, iv)
 }
