@@ -73,6 +73,14 @@ pub struct SignupRequest {
     pub signing_public_key: Option<String>,
     #[serde(default)]
     pub encrypted_signing_key: Option<serde_json::Value>,
+    /// The post-quantum keys (see [`super::pq`]): the account's X-Wing and ML-DSA-65 public keys
+    /// (together or neither; later through `PUT /auth/pq-identity`) and the phrase's X-Wing key.
+    #[serde(default)]
+    pub kem_public_key: Option<String>,
+    #[serde(default)]
+    pub pq_signing_public_key: Option<String>,
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
     /// The account root key (see [`super::root_key`]), all four together or none (a client
     /// predating root keys; the account migrates on its next sign-in on a current client). The
     /// account id is client-chosen with them, because the wraps' associated data binds it.
@@ -138,6 +146,8 @@ pub struct PublicKeyResponse {
     pub email: String,
     pub public_key: Option<String>,
     pub signing_public_key: Option<String>,
+    pub kem_public_key: Option<String>,
+    pub pq_signing_public_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +237,9 @@ pub struct RecoverAccountRequest {
     /// app keys under it, replacing every stored one. Refused while a recovery slot exists.
     #[serde(default)]
     pub app_keys: Option<Vec<AppKeyInput>>,
+    /// The phrase's X-Wing key ([`super::pq`]), stored when the account has none yet.
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -287,6 +300,13 @@ pub struct AuthResponse {
     pub signing_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypted_signing_key: Option<serde_json::Value>,
+    /// The published post-quantum keys ([`super::pq`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kem_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_signing_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_kem_public_key: Option<String>,
     pub is_e2ee: bool,
     /// The KDF behind the key wrapping `encrypted_dek`, `encrypted_private_key` and
     /// `encrypted_root_key`.
@@ -330,6 +350,9 @@ struct UserRow {
     recovery_encrypted_private_key: Option<serde_json::Value>,
     signing_public_key: Option<String>,
     encrypted_signing_key: Option<serde_json::Value>,
+    kem_public_key: Option<String>,
+    pq_signing_public_key: Option<String>,
+    recovery_kem_public_key: Option<String>,
     is_e2ee: bool,
     kdf_version: i16,
     kdf_params: serde_json::Value,
@@ -348,7 +371,8 @@ struct UserRow {
 /// Columns selected for [`UserRow`], shared by every user SELECT/RETURNING.
 const USER_COLUMNS: &str = "id, email, display_name, password_hash, is_admin, salt, public_key, \
      recovery_public_key, encrypted_dek, encrypted_private_key, recovery_encrypted_dek, recovery_encrypted_private_key, \
-     signing_public_key, encrypted_signing_key, is_e2ee, kdf_version, kdf_params, root_key_created_at, encrypted_root_key, \
+     signing_public_key, encrypted_signing_key, kem_public_key, pq_signing_public_key, recovery_kem_public_key, \
+     is_e2ee, kdf_version, kdf_params, root_key_created_at, encrypted_root_key, \
      recovery_encrypted_root_key, deletion_scheduled_at, disabled_at, last_login_at, created_at";
 
 /// Upper bound roughly matching the RFC 5321 address limit.
@@ -785,6 +809,9 @@ async fn start_session(
         encrypted_private_key: user.encrypted_private_key.clone(),
         signing_public_key: user.signing_public_key.clone(),
         encrypted_signing_key: user.encrypted_signing_key.clone(),
+        kem_public_key: user.kem_public_key.clone(),
+        pq_signing_public_key: user.pq_signing_public_key.clone(),
+        recovery_kem_public_key: user.recovery_kem_public_key.clone(),
         is_e2ee: user.is_e2ee,
         kdf_version: user.kdf().version(),
         kdf_params: user.kdf().params(),
@@ -878,6 +905,22 @@ async fn insert_user(
     .await?;
     if let (Some(user), Some(app_keys)) = (&inserted, &req.app_keys) {
         root_key::replace_app_keys(conn, user.id, app_keys).await?;
+    }
+    let kem = super::pq::normalize(req.kem_public_key.as_deref());
+    let recovery_kem = super::pq::normalize(req.recovery_kem_public_key.as_deref());
+    if let (Some(user), true) = (&inserted, kem.is_some() || recovery_kem.is_some()) {
+        let updated: UserRow = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(format!(
+            "UPDATE users SET kem_public_key = $2, pq_signing_public_key = $3, recovery_kem_public_key = $4
+              WHERE id = $1
+          RETURNING {USER_COLUMNS}"
+        )))
+        .bind(user.id)
+        .bind(&kem)
+        .bind(super::pq::normalize(req.pq_signing_public_key.as_deref()))
+        .bind(&recovery_kem)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok(Some(updated));
     }
     Ok(inserted)
 }
@@ -1009,6 +1052,13 @@ pub async fn signup(
         req.encrypted_signing_key.as_ref(),
     )?;
     validate_signup_root_key(&req)?;
+    super::pq::validate_identity(
+        super::pq::normalize(req.kem_public_key.as_deref()).as_deref(),
+        super::pq::normalize(req.pq_signing_public_key.as_deref()).as_deref(),
+    )?;
+    if let Some(key) = super::pq::normalize(req.recovery_kem_public_key.as_deref()) {
+        super::pq::validate_kem_key("recovery_kem_public_key", &key)?;
+    }
     if let Some(passkey) = &req.passkey {
         super::passkeys::validate_signup_passkey(&state, passkey)?;
     }
@@ -1379,6 +1429,7 @@ pub async fn get_recovery_keys(
         salt: Option<String>,
         public_key: Option<String>,
         recovery_public_key: Option<String>,
+        recovery_kem_public_key: Option<String>,
         recovery_encrypted_dek: Option<serde_json::Value>,
         recovery_encrypted_private_key: Option<serde_json::Value>,
         recovery_encrypted_root_key: Option<serde_json::Value>,
@@ -1388,7 +1439,7 @@ pub async fn get_recovery_keys(
     let email = query.email.trim().to_lowercase();
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT u.id, u.password_hash, u.salt, u.public_key, u.recovery_public_key,
-                u.recovery_encrypted_dek, u.recovery_encrypted_private_key,
+                u.recovery_kem_public_key, u.recovery_encrypted_dek, u.recovery_encrypted_private_key,
                 u.recovery_encrypted_root_key, k.wrapped_key AS todo_app_key,
                 {TODO_TOKEN_ISSUED} AS todo_token_issued
            FROM users u
@@ -1402,8 +1453,11 @@ pub async fn get_recovery_keys(
 
     let seed = dummy_secret(&state, &email);
     let recoverable = row.and_then(|r| {
-        let (version, recipient) =
-            recovery::recipient(r.recovery_public_key.as_deref(), r.public_key.as_deref())?;
+        let (version, recipient) = recovery::recipient(
+            r.recovery_kem_public_key.as_deref(),
+            r.recovery_public_key.as_deref(),
+            r.public_key.as_deref(),
+        )?;
         // See `TODO_TOKEN_ISSUED`: such an account answers like one that cannot be recovered.
         if version == recovery::RECOVERY_KEY_V1 && r.todo_token_issued {
             return None;
@@ -1429,17 +1483,20 @@ pub async fn get_recovery_keys(
                 r.todo_app_key
                     .unwrap_or_else(|| recovery::dummy_versioned_wrap(&seed, "todo")),
             ),
-            None => (
-                seed.clone(),
-                recovery::dummy_wrapped_key(&seed, "dek"),
-                recovery::dummy_wrapped_key(&seed, "priv"),
-                recovery::dummy_fingerprint(&seed),
-                recovery::RECOVERY_KEY_V2,
-                recovery::dummy_public_key(&seed),
-                recovery::dummy_user_id(&seed),
-                recovery::dummy_root_slot(&seed),
-                recovery::dummy_versioned_wrap(&seed, "todo"),
-            ),
+            None => {
+                let (version, recipient) = recovery::dummy_recipient(&seed);
+                (
+                    seed.clone(),
+                    recovery::dummy_wrapped_key(&seed, "dek"),
+                    recovery::dummy_wrapped_key(&seed, "priv"),
+                    recovery::dummy_fingerprint(&seed),
+                    version,
+                    recipient,
+                    recovery::dummy_user_id(&seed),
+                    recovery::dummy_root_slot(&seed),
+                    recovery::dummy_versioned_wrap(&seed, "todo"),
+                )
+            }
         };
     let challenge = recovery::issue_challenge(
         &state.config.jwt_secret,
@@ -1513,15 +1570,23 @@ async fn recover(
     if claims.email != email {
         return Err(AppError::Unauthorized);
     }
-    let (user_id, old_hash, public_key, recovery_public_key, todo_token_issued): (
+    let (
+        user_id,
+        old_hash,
+        public_key,
+        recovery_public_key,
+        recovery_kem_public_key,
+        todo_token_issued,
+    ): (
         Uuid,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         bool,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT u.id, u.password_hash, u.public_key, u.recovery_public_key,
-                {TODO_TOKEN_ISSUED}
+                u.recovery_kem_public_key, {TODO_TOKEN_ISSUED}
            FROM users u
           WHERE u.email = $1 AND u.is_e2ee = TRUE"
     )))
@@ -1529,8 +1594,12 @@ async fn recover(
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::Unauthorized)?;
-    let (version, key) = recovery::recipient(recovery_public_key.as_deref(), public_key.as_deref())
-        .ok_or(AppError::Unauthorized)?;
+    let (version, key) = recovery::recipient(
+        recovery_kem_public_key.as_deref(),
+        recovery_public_key.as_deref(),
+        public_key.as_deref(),
+    )
+    .ok_or(AppError::Unauthorized)?;
     if version == recovery::RECOVERY_KEY_V1 && todo_token_issued {
         return Err(AppError::Unauthorized);
     }
@@ -1588,6 +1657,21 @@ async fn recover(
     .await?;
     if updated.rows_affected() == 0 {
         return Err(AppError::Unauthorized);
+    }
+    // A version 2 answer proved the phrase: its X-Wing key may join it (version 3 already has one;
+    // version 1 proved only the device key).
+    if version == recovery::RECOVERY_KEY_V2 {
+        if let Some(kem) = super::pq::normalize(req.recovery_kem_public_key.as_deref()) {
+            super::pq::validate_kem_key("recovery_kem_public_key", &kem)?;
+            sqlx::query(
+                "UPDATE users SET recovery_kem_public_key = COALESCE(recovery_kem_public_key, $2)
+                  WHERE id = $1",
+            )
+            .bind(user_id)
+            .bind(&kem)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     match (&req.encrypted_root_key, &req.app_keys) {
         // A client predating root keys: the stored password slot is under the old MEK.
@@ -1659,6 +1743,9 @@ pub struct RegisterRecoveryKeyRequest {
     #[serde(default)]
     pub reauth_token: Option<String>,
     pub recovery_public_key: String,
+    /// The phrase's X-Wing key; added to an account whose stored recovery key is this phrase's.
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
 }
 
 /// `PUT /auth/recovery-key`: register the phrase-derived recovery key of an account created
@@ -1678,13 +1765,24 @@ pub async fn register_recovery_key(
     .await?;
     let key = req.recovery_public_key.trim().to_ascii_lowercase();
     validate_recovery_public_key(Some(&key), row.public_key.as_deref())?;
+    let kem = super::pq::normalize(req.recovery_kem_public_key.as_deref());
+    if let Some(kem) = &kem {
+        super::pq::validate_kem_key("recovery_kem_public_key", kem)?;
+    }
+    // The X-Wing key joins only the recovery key it came with, and only once.
     let stored: Option<String> = sqlx::query_scalar(
-        "UPDATE users SET recovery_public_key = COALESCE(recovery_public_key, $2), updated_at = now()
+        "UPDATE users SET recovery_public_key = COALESCE(recovery_public_key, $2),
+                          recovery_kem_public_key = CASE
+                              WHEN COALESCE(recovery_public_key, $2) = $2
+                              THEN COALESCE(recovery_kem_public_key, $3)
+                              ELSE recovery_kem_public_key END,
+                          updated_at = now()
           WHERE id = $1
       RETURNING recovery_public_key",
     )
     .bind(user.user_id)
     .bind(&key)
+    .bind(&kem)
     .fetch_one(&state.pool)
     .await?;
     if stored.as_deref() != Some(key.as_str()) {
@@ -1700,6 +1798,9 @@ pub struct ReplaceRecoveryKeyRequest {
     #[serde(default)]
     pub reauth_token: Option<String>,
     pub recovery_public_key: String,
+    /// The new phrase's X-Wing key; without it the account has none until the phrase is used.
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
     /// The DEK and private key wrapped under the new phrase's recovery key. Required.
     #[serde(default)]
     pub recovery_encrypted_dek: Option<serde_json::Value>,
@@ -1750,10 +1851,16 @@ pub async fn replace_recovery_key(
     if let Some(slot) = &req.recovery_encrypted_root_key {
         root_key::validate_recovery_slot(slot)?;
     }
-    // The old phrase's root slot goes with its blobs; an account without a root keeps none.
+    let kem = super::pq::normalize(req.recovery_kem_public_key.as_deref());
+    if let Some(kem) = &kem {
+        super::pq::validate_kem_key("recovery_kem_public_key", kem)?;
+    }
+    // The old phrase's root slot and X-Wing key go with its blobs; an account without a root
+    // keeps no slot.
     let updated = sqlx::query(
         "UPDATE users
             SET recovery_public_key = $1,
+                recovery_kem_public_key = $7,
                 recovery_encrypted_dek = $2,
                 recovery_encrypted_private_key = $3,
                 recovery_encrypted_root_key = CASE WHEN root_key_created_at IS NULL THEN NULL
@@ -1767,6 +1874,7 @@ pub async fn replace_recovery_key(
     .bind(user.user_id)
     .bind(&row.password_hash)
     .bind(&req.recovery_encrypted_root_key)
+    .bind(&kem)
     .execute(&state.pool)
     .await?;
     if updated.rows_affected() == 0 {
@@ -1785,19 +1893,31 @@ pub async fn get_public_key(
     // Looked up to share a todo project with the account.
     user.require_app(root_key::TODO_APP)?;
     let email = query.email.trim().to_lowercase();
-    let row: Option<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, email::TEXT, public_key, signing_public_key FROM users WHERE email = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await?;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Uuid, String, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, email::TEXT, public_key, signing_public_key, kem_public_key, pq_signing_public_key
+               FROM users WHERE email = $1",
+        )
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await?;
 
     match row {
-        Some((user_id, email, public_key, signing_public_key)) => Ok(Json(PublicKeyResponse {
+        Some((
             user_id,
             email,
             public_key,
             signing_public_key,
+            kem_public_key,
+            pq_signing_public_key,
+        )) => Ok(Json(PublicKeyResponse {
+            user_id,
+            email,
+            public_key,
+            signing_public_key,
+            kem_public_key,
+            pq_signing_public_key,
         })),
         None => Err(AppError::NotFound),
     }

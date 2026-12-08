@@ -6,6 +6,7 @@ mod bip39;
 mod identity;
 mod kdf;
 mod keyring;
+mod pq;
 mod root_key;
 
 pub use api_token::*;
@@ -13,6 +14,7 @@ pub use bip39::*;
 pub use identity::*;
 pub use kdf::*;
 pub use keyring::*;
+pub use pq::*;
 pub use root_key::*;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};

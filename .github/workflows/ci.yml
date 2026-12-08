@@ -150,14 +150,14 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
       - run: bun install --frozen-lockfile
-      # Every workspace that defines `typecheck`: the core packages.
+      # Every workspace that defines `typecheck` (`bun check`): the core packages.
       - run: bun run --parallel --filter '*' typecheck
       # The licences of the JS packages the builds ship, against an allow-list.
       - run: node scripts/third-party-licenses.mjs --check
       # devenv.lock's copy of the flake's nixpkgs and rust-overlay must match flake.lock.
       - run: node scripts/check-devenv-lock.mjs
       - run: bunx oxlint .
-      - run: bunx prettier --check .
+      - run: bun fmt --check
 
   msrv:
     name: MSRV
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       - run: nix build -L --no-link .#atlas-server
 
   test-rust:
@@ -241,7 +241,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       # Prebuilt, checksum-verified binary; version matches devenv's.
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.143
           fallback: none
@@ -270,13 +270,13 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
       - run: bun install --frozen-lockfile
-      # `--bun` runs vitest itself under Bun's runtime; these suites are runtime-agnostic pure TS.
+      # Each package's `test` script: `bun test`, every file in a fresh global (`--parallel`).
       - name: client-core
         working-directory: packages/client-core
-        run: bunx --bun vitest run
+        run: bun run test
       - name: sdk
         working-directory: packages/sdk
-        run: bunx --bun vitest run
+        run: bun run test
       # The npm tarballs the release attaches, packed and installed as another repository would.
       - name: Pack the core packages
         run: |
@@ -297,7 +297,7 @@ jobs:
           persist-credentials: false
       - name: Install Rust (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
           fallback: none

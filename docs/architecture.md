@@ -849,8 +849,10 @@ kinds:
 - `wrapped`: the user's own copy of the PEK under their DEK, with the project id as associated
   data (`{ "v": 2, "iv": …, "ct": … }`), so the server cannot return one project's key as
   another's. Older copies are `{ "iv": …, "ct": … }` with nothing bound.
-- `sealed`: a delivery from an owner, sealed to the user's X25519 public key with an ephemeral
-  ECDH and AES-256-GCM. The user's client opens it and stores it back as its own `wrapped` copy.
+- `sealed`: a delivery from an owner, sealed to the user's X-Wing key once they published one
+  (`{ "kem": "xwing", "encapsulated": …, "encryptedKey": … }`, see
+  [Post-quantum keys](#post-quantum-keys)), else to their X25519 public key with an ephemeral ECDH
+  and AES-256-GCM. The user's client opens it and stores it back as its own `wrapped` copy.
 
 The history keeps every key a user ever held, so content encrypted under a forked or retired key
 stays readable.
@@ -881,6 +883,11 @@ the sealed bytes (`crypto/identity.ts`, vectors in `test-vectors/identity_vector
 server stores the signature with the signer and hands both back with the signer's published
 keys. It checks only that the signature is well formed. The recipient verifies it against the
 key it pinned for that owner.
+
+An owner with post-quantum keys signs a hybrid signature instead: Ed25519 then ML-DSA-65, both
+over a version 2 message that also names the seal's form (`x25519` or `xwing`). Once the
+recipient has pinned the owner's post-quantum keys, only a hybrid signature with both halves valid
+counts.
 
 Both public halves of an account's identity are published (`GET /users/public-key`, the member
 list).
@@ -915,6 +922,7 @@ field's encryption binds the value to its name.
 | `minted:<projectId>`            | key id                       | The user created the project's key when sharing it. It stays canonical whatever the server names.                                                                      |
 | `pin:<projectId>:<userId>`      | public key                   | The invitee's public key as fetched at invite time (trust on first use), or the X25519 key of an owner whose signed delivery was loaded. Keys go only to pinned pairs. |
 | `identity:<userId>`             | `<X25519 hex>:<Ed25519 hex>` | Another account's identity keys, pinned on first sight. The Ed25519 half may be filled in later. A key that differs from the pin is reported, never adopted.           |
+| `pq:<userId>`                   | post-quantum fingerprint     | `pqFingerprint` of another account's X-Wing and ML-DSA-65 keys, pinned on first sight. Once pinned, keys that are missing or differ read as a changed identity.        |
 | `verified:<userId>`             | safety number                | Compared out of band. Counts only while it matches the pinned keys.                                                                                                    |
 | `retired:<projectId>:<keyId>`   |                              | A rotation retired this key. It is never made canonical again.                                                                                                         |
 | `first_key_members:<projectId>` | comma-separated user ids     | Members of a project shared before project keys existed, as they stood when it got its first key. Each is pinned on first delivery.                                    |
@@ -958,7 +966,8 @@ would go unnoticed. Safety numbers close that gap.
 
 The share dialog shows a safety number per member, derived from both accounts' identity keys and
 identical on both screens: Signal's iterated SHA-512 over each side's account id and both
-identity keys, 30 digits per side, sorted so both see the same 60. The two compare it in person
+identity keys, 30 digits per side, sorted so both see the same 60. A side with post-quantum keys
+uses version 2, which adds its post-quantum fingerprint to the hashed keys. The two compare it in person
 or on a call and can mark the member verified. The mark is kept in the synced trust state and
 holds only for those exact keys. If a key changes, the dialog shows a warning instead.
 
@@ -1070,7 +1079,9 @@ Downloads are decrypted chunk by chunk and the hash is checked again.
 ### Recovery
 
 `POST /auth/recover` requires answering a challenge sealed to the recovery keypair, which only
-the 24-word phrase can derive. The client then unwraps its keys with the recovery key, recovers
+the 24-word phrase can derive. An account with a recovery X-Wing key gets a version 3 challenge
+sealed with X-Wing; an address without one gets a stand-in of version 2 or 3, fixed per address, so
+the version reveals nothing. The client then unwraps its keys with the recovery key, recovers
 the root key (see [Account root key](#account-root-key)) and sets a new password. It deletes the account's passkeys; a passkey-only account comes out of recovery with a
 password.
 
@@ -1079,6 +1090,37 @@ its recovery key and keypair as signup does, and sends the recovery public key w
 the DEK and the private key wrapped under the new key to `POST /auth/recovery-key/replace`. That
 checks the current password and swaps them in one `UPDATE`. Challenges are bound to the key they were
 sealed to, so the old phrase stops working at once.
+
+### Post-quantum keys
+
+Every public-key step has a post-quantum half, so recording today's traffic does not let a future
+quantum computer open it ([ADR 0007](decisions/0007-hybrid-post-quantum-keys.md)). Formats are
+pinned by `test-vectors/pq_vectors.json`, which the TypeScript and Rust clients both assert.
+
+| Key                          | Derived from                                                | Use                                                               |
+| ---------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------- |
+| X-Wing (ML-KEM-768 + X25519) | `HKDF-SHA256(DEK, "atlas-xwing-identity-v1")` as the seed   | Project key deliveries (`sealKeyPq`, `HKDF(ss, "atlas-seal-v2")`) |
+| ML-DSA-65                    | `HKDF-SHA256(DEK, "atlas-mldsa65-identity-v1")` as the seed | The second half of hybrid delivery signatures                     |
+| Recovery X-Wing              | `HKDF-SHA256(phrase seed, salt, "atlas-recovery-kem-v1")`   | The recovery challenge (version 3) and the sealed recovery slot   |
+
+The keys come from the DEK and the phrase, never from an X25519 or Ed25519 secret: a quantum
+computer could recover those from their public halves. Every device derives them, so nothing new
+is stored.
+
+- **Publishing.** Signup sends `kem_public_key`, `pq_signing_public_key` and
+  `recovery_kem_public_key`. An older account publishes its keys once with
+  `PUT /auth/pq-identity`, which needs a fresh sign-in or install proof like the signing key and
+  refuses different keys afterwards (`409 pq_identity_already_set`). Replacing or recovering with
+  the phrase sends its new recovery X-Wing key.
+- **Sealing.** A key goes to a member's X-Wing key whenever they published one; X25519 is only for
+  members who never have. The sealed recovery slot is X-Wing only
+  (`{ v: 1, iv, ct, kem: "xwing", enc }`, `HKDF(ss, "atlas-root-seal-v2")`, the recipient bound in
+  the associated data). New clients never write a classical one. The server pads every recovery
+  slot with stand-in `epk`, `kem` and `enc`, so clients try each form in turn.
+- **Signing.** Delivery signatures are hybrid once the sender has published its keys (see
+  [Signed deliveries](#signed-deliveries)).
+- **Trust.** The `pq:<userId>` pin stops a server from stripping the keys to force a classical
+  seal or an Ed25519-only signature.
 
 ### Key storage on the client
 

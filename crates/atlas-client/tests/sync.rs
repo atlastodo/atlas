@@ -1,8 +1,9 @@
 //! The session, sync and key hydration against the in-memory fake server.
 
 use atlas_client::crypto::{
-    encrypt_field, project_key_id, random_bytes, seal_key, sign_delivery, signing_public_key,
-    x25519_public_key, DeliveryFields, FieldLocation, KeyScope,
+    derive_pq_identity, encrypt_field, project_key_id, random_bytes, seal_key, seal_key_pq,
+    sign_delivery, sign_delivery_hybrid_deterministic, signing_public_key, x25519_public_key,
+    DeliveryFields, FieldLocation, KeyScope,
 };
 use atlas_client::session::{ConnectOptions, Session};
 use atlas_client::testing::{FakeServer, USER_ID};
@@ -167,37 +168,74 @@ fn an_incompatible_server_is_refused_before_signing_in() {
 }
 
 /// A project shared by another owner: its key arrives sealed to this account and signed by the
-/// owner, and opens the project's values. A delivery with a bad signature is refused.
+/// owner, and opens the project's values. A delivery with a bad signature is refused, and so is an
+/// Ed25519-only signature from an owner who published post-quantum keys.
 #[test]
 fn signed_project_key_deliveries_open_shared_content() {
     atlas_client::testing::register_test_app();
-    for good_signature in [true, false] {
+    #[derive(PartialEq)]
+    enum Case {
+        Classical,
+        WrongRecipient,
+        Hybrid,
+        Downgraded,
+    }
+    for case in [
+        Case::Classical,
+        Case::WrongRecipient,
+        Case::Hybrid,
+        Case::Downgraded,
+    ] {
+        let good_signature = matches!(case, Case::Classical | Case::Hybrid);
         let server = FakeServer::new();
         let owner = "01920000-0000-7000-8000-0000000000bb";
         let owner_x25519: [u8; 32] = random_bytes();
         let owner_signing: [u8; 32] = random_bytes();
+        let owner_pq = derive_pq_identity(&random_bytes());
         let project = Uuid::new_v4().to_string();
         let task = Uuid::new_v4().to_string();
         let pek: [u8; 32] = random_bytes();
         let key_id = project_key_id(&pek);
-        let sealed = seal_key(&pek, &server.public_key()).unwrap();
-        let signature = sign_delivery(
-            &owner_signing,
-            &DeliveryFields {
-                project_id: &project,
-                recipient_id: if good_signature { USER_ID } else { owner },
-                key_id: &key_id,
-                sealed: &sealed,
+        let classical = seal_key(&pek, &server.public_key()).unwrap();
+        let pq_sealed = seal_key_pq(&pek, &derive_pq_identity(&server.dek).kem_public_key).unwrap();
+        let fields = DeliveryFields {
+            project_id: &project,
+            recipient_id: if case == Case::WrongRecipient {
+                owner
+            } else {
+                USER_ID
             },
-        )
-        .unwrap();
+            key_id: &key_id,
+            sealed: (&classical).into(),
+        };
+        let (sealed, signature) = match case {
+            Case::Hybrid => {
+                let fields = DeliveryFields {
+                    sealed: (&pq_sealed).into(),
+                    ..fields
+                };
+                (
+                    json!(pq_sealed),
+                    sign_delivery_hybrid_deterministic(&owner_signing, &owner_pq, &fields).unwrap(),
+                )
+            }
+            _ => (
+                json!(classical),
+                sign_delivery(&owner_signing, &fields).unwrap(),
+            ),
+        };
+        let mut row = json!({
+            "project_id": project, "key_id": key_id, "kind": "sealed",
+            "encrypted_pek": sealed, "signature": signature, "signed_by": owner,
+            "signer_public_key": x25519_public_key(&owner_x25519),
+            "signer_signing_key": signing_public_key(&owner_signing),
+        });
+        if matches!(case, Case::Hybrid | Case::Downgraded) {
+            row["signer_kem_public_key"] = json!(owner_pq.kem_public_key);
+            row["signer_pq_signing_key"] = json!(owner_pq.signing_public_key);
+        }
         server.state.lock().unwrap().project_keys = json!({
-            "keys": [{
-                "project_id": project, "key_id": key_id, "kind": "sealed",
-                "encrypted_pek": sealed, "signature": signature, "signed_by": owner,
-                "signer_public_key": x25519_public_key(&owner_x25519),
-                "signer_signing_key": signing_public_key(&owner_signing),
-            }],
+            "keys": [row],
             "canonical": { project.clone(): key_id },
         });
         // The server-written membership rows: the owner's and this account's.

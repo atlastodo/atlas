@@ -11,6 +11,7 @@ export * from "./discovery";
 export * from "./projectKeys";
 export * from "./rotation";
 export * from "./signingKey";
+export * from "./pqIdentity";
 export * from "./scope";
 export * from "./trust";
 export * from "./store";

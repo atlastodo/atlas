@@ -19,6 +19,7 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { decryptAesGcm, encryptAesGcm } from "./aes";
+import { xwingOpen, xwingPublicKey, xwingSeal, type PqSealRandomness } from "./pq";
 import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "./utils";
 
 /** The app whose key is the account's original DEK. */
@@ -37,6 +38,12 @@ export interface RootKeyWrap {
 /** A root key sealed to the recovery public key: `epk` is the ephemeral X25519 public key (hex). */
 export interface SealedRootKeyWrap extends RootKeyWrap {
   epk: string;
+}
+
+/** A root key sealed with X-Wing to the recovery X-Wing key: `enc` is the encapsulation (hex). */
+export interface PqSealedRootKeyWrap extends RootKeyWrap {
+  kem: "xwing";
+  enc: string;
 }
 
 /**
@@ -131,6 +138,53 @@ export function sealRootKey(
   };
 }
 
+const pqSealedAad = (userId: string, recipientHex: string) =>
+  json([
+    "atlas-root-key",
+    1,
+    userId.toLowerCase(),
+    "recovery-sealed-xwing",
+    recipientHex.toLowerCase(),
+  ]);
+const PQ_ROOT_SEAL_INFO = "atlas-root-seal-v2";
+
+/**
+ * Seal the root with X-Wing to the account's recovery X-Wing key (hex): the post-quantum form of
+ * {@link sealRootKey}, and the only one this client writes.
+ */
+export function sealRootKeyPq(
+  root: Uint8Array,
+  recoveryKemPublicKey: string,
+  userId: string,
+  rand?: PqSealRandomness,
+): PqSealedRootKeyWrap {
+  const { encapsulated, encryptedKey } = xwingSeal(
+    checkKey(root, "a root key"),
+    recoveryKemPublicKey,
+    PQ_ROOT_SEAL_INFO,
+    pqSealedAad(userId, recoveryKemPublicKey),
+    rand,
+  );
+  return { v: 1, iv: encryptedKey.iv, ct: encryptedKey.ct, kem: "xwing", enc: encapsulated };
+}
+
+/** Open a {@link sealRootKeyPq} seal with the recovery X-Wing seed. */
+export function unsealRootKeyPq(
+  sealed: PqSealedRootKeyWrap,
+  recoveryKemSeed: Uint8Array,
+  userId: string,
+): Uint8Array {
+  if (sealed.v !== 1) throw new Error("unknown root key wrap version");
+  const recipient = xwingPublicKey(recoveryKemSeed);
+  const root = xwingOpen(
+    { encapsulated: sealed.enc, encryptedKey: { iv: sealed.iv, ct: sealed.ct } },
+    recoveryKemSeed,
+    PQ_ROOT_SEAL_INFO,
+    pqSealedAad(userId, recipient),
+  );
+  return checkKey(root, "root key");
+}
+
 /** Open a {@link sealRootKey} seal with the recovery secret key. */
 export function unsealRootKey(
   sealed: SealedRootKeyWrap,
@@ -147,10 +201,18 @@ export function unsealRootKey(
  * a stand-in `epk`, so both are tried; throws when neither opens.
  */
 export function openRecoverySlot(
-  slot: RootKeyWrap & { epk?: string },
-  recovery: { wrapKey: Uint8Array; secretKey: Uint8Array },
+  slot: RootKeyWrap & { epk?: string; kem?: string; enc?: string },
+  recovery: { wrapKey: Uint8Array; secretKey: Uint8Array; kemSeed?: Uint8Array },
   userId: string,
 ): Uint8Array {
+  // The server pads every slot with stand-in `epk`, `kem` and `enc`, so each form is tried in turn.
+  if (slot.kem === "xwing" && typeof slot.enc === "string" && recovery.kemSeed) {
+    try {
+      return unsealRootKeyPq(slot as PqSealedRootKeyWrap, recovery.kemSeed, userId);
+    } catch {
+      // Not sealed with X-Wing: a stand-in.
+    }
+  }
   if (typeof slot.epk === "string") {
     try {
       return unsealRootKey(slot as SealedRootKeyWrap, recovery.secretKey, userId);

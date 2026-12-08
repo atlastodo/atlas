@@ -13,7 +13,9 @@ import {
   generateRootKey,
   kdfToWire,
   openRecoverySlot,
+  isPqSealedKey,
   unsealKey,
+  unsealKeyPq,
   unwrapKey,
   unwrapRootKey,
   wrapKey,
@@ -177,8 +179,14 @@ export async function buildRecoveryRequest(
     keys = deriveRecoveryKeys(phrase, salt);
     dek = unwrapKey(recovery_encrypted_dek, keys.wrapKey);
     privateKey = unwrapKey(recovery_encrypted_private_key, keys.wrapKey);
-    const answeringKey = recoveryKeys.recovery_key_version === 2 ? keys.auth.secretKey : privateKey;
-    nonce = unsealKey(challenge.sealed, answeringKey);
+    if (isPqSealedKey(challenge.sealed)) {
+      // Version 3: sealed with X-Wing to the phrase's post-quantum recovery key.
+      nonce = unsealKeyPq(challenge.sealed, keys.kem.seed);
+    } else {
+      const answeringKey =
+        recoveryKeys.recovery_key_version === 2 ? keys.auth.secretKey : privateKey;
+      nonce = unsealKey(challenge.sealed, answeringKey);
+    }
   } catch (err) {
     throw new RecoveryPhraseError(err);
   }
@@ -192,6 +200,8 @@ export async function buildRecoveryRequest(
     encrypted_dek: wrapKey(dek, next.mek),
     encrypted_private_key: wrapKey(privateKey, next.mek),
     ...kdfToWire(newKdf),
+    // Registers the phrase's post-quantum key, for an account that predates it (kept otherwise).
+    recovery_kem_public_key: keys.kem.publicKey,
     ...recoveredRoot(recoveryKeys, keys, next.mek, {
       dek,
       privateKey,
@@ -227,7 +237,11 @@ function recoveredRoot(
     try {
       const candidate = openRecoverySlot(
         slot,
-        { wrapKey: phraseKeys.wrapKey, secretKey: phraseKeys.auth.secretKey },
+        {
+          wrapKey: phraseKeys.wrapKey,
+          secretKey: phraseKeys.auth.secretKey,
+          kemSeed: phraseKeys.kem.seed,
+        },
         userId,
       );
       const todo = openTodoAppKey(candidate, userId, [{ app: "todo", wrapped_key: todoKey }]);
@@ -259,19 +273,29 @@ export async function buildRecoveryKeyRegistration(
   const blob = recoveryKeys.recovery_encrypted_dek;
   if (!blob) throw new RecoveryPhraseError();
   let recoveryPublicKey: string;
+  let recoveryKemPublicKey: string;
   try {
     const keys = deriveRecoveryKeys(phrase, material.salt);
     const dek = unwrapKey(blob, keys.wrapKey);
     if (!sameBytes(dek, material.dek)) throw new Error("the recovery blob holds another DEK");
     recoveryPublicKey = keys.auth.publicKey;
+    recoveryKemPublicKey = keys.kem.publicKey;
   } catch (err) {
     throw new RecoveryPhraseError(err);
   }
   if (isPasskeyProof(currentPassword)) {
-    return { reauth_token: currentPassword.reauthToken, recovery_public_key: recoveryPublicKey };
+    return {
+      reauth_token: currentPassword.reauthToken,
+      recovery_public_key: recoveryPublicKey,
+      recovery_kem_public_key: recoveryKemPublicKey,
+    };
   }
   const { authHash } = await deriveAuthAndMekAsync(currentPassword, material.salt, material.kdf);
-  return { current_password: authHash, recovery_public_key: recoveryPublicKey };
+  return {
+    current_password: authHash,
+    recovery_public_key: recoveryPublicKey,
+    recovery_kem_public_key: recoveryKemPublicKey,
+  };
 }
 
 /**
@@ -301,6 +325,7 @@ export async function buildRecoveryPhraseReplacement(
   const payload: ReplaceRecoveryKeyPayload = {
     ...proof,
     recovery_public_key: recovery.auth.publicKey,
+    recovery_kem_public_key: recovery.kem.publicKey,
     recovery_encrypted_dek: wrapKey(material.dek, recovery.wrapKey),
     recovery_encrypted_private_key: wrapKey(material.privateKey, recovery.wrapKey),
   };

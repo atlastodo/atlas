@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "bun:test";
 import { ApiError } from "./api";
 import {
   buildRootKeyMigration,
@@ -27,7 +27,9 @@ import {
   randomBytes,
   sealKey,
   sealRootKey,
-  unsealRootKey,
+  unsealRootKeyPq,
+  xwingPublicKey,
+  type PqSealedRootKeyWrap,
   unwrapAppKey,
   unwrapRootKey,
   wrapKey,
@@ -123,14 +125,19 @@ describe("ensureRootKey", () => {
     };
   }
 
-  it("migrates an account without a root, sealing the recovery slot to its recovery key", async () => {
+  it("migrates an account without a root, sealing the recovery slot with X-Wing", async () => {
     const a = await account();
     const recovery = generateUserKeypair();
+    const kemSeed = randomBytes(32);
     const api = fakeApi();
     const result = await ensureRootKey(api, {
       ...a,
       rootKey: null,
-      state: { hasRootKey: false, recoveryPublicKey: recovery.publicKey },
+      state: {
+        hasRootKey: false,
+        recoveryPublicKey: recovery.publicKey,
+        recoveryKemPublicKey: xwingPublicKey(kemSeed),
+      },
     });
     expect(api.migrateRootKey).toHaveBeenCalledOnce();
     const payload = api.migrateRootKey.mock.calls[0]![0] as unknown as ReturnType<
@@ -138,14 +145,30 @@ describe("ensureRootKey", () => {
     >["payload"];
     expect(payload.current_password).toBe(a.authHash);
     expect(payload.recovery_public_key).toBe(recovery.publicKey);
+    expect(payload.recovery_kem_public_key).toBe(xwingPublicKey(kemSeed));
     const root = unwrapRootKey(payload.encrypted_root_key, a.mek, a.userId, "password");
     expect(root).toEqual(result!.rootKey);
-    expect(
-      unsealRootKey(payload.recovery_encrypted_root_key!, recovery.secretKey, a.userId),
-    ).toEqual(root);
+    const slot = payload.recovery_encrypted_root_key as PqSealedRootKeyWrap;
+    expect(slot.kem).toBe("xwing");
+    expect(unsealRootKeyPq(slot, kemSeed, a.userId)).toEqual(root);
+    // Bound to the account.
+    expect(() => unsealRootKeyPq(slot, kemSeed, crypto.randomUUID())).toThrow();
     // The DEK is the todo key, unchanged.
     expect(openTodoAppKey(root, a.userId, payload.app_keys).dek).toEqual(a.dek);
     expect(result!.state).toMatchObject({ hasRootKey: true, hasRecoveryRootKey: true });
+  });
+
+  it("never seals the recovery slot classically: without an X-Wing recovery key it stays empty", async () => {
+    const a = await account();
+    const api = fakeApi();
+    const result = await ensureRootKey(api, {
+      ...a,
+      rootKey: null,
+      state: { hasRootKey: false, recoveryPublicKey: generateUserKeypair().publicKey },
+    });
+    const payload = api.migrateRootKey.mock.calls[0]![0] as unknown as Record<string, unknown>;
+    expect(payload.recovery_encrypted_root_key).toBeUndefined();
+    expect(result!.state.hasRecoveryRootKey).toBe(false);
   });
 
   it("leaves the recovery slot empty for an account without a recovery key", async () => {
@@ -188,22 +211,24 @@ describe("ensureRootKey", () => {
     ).rejects.toThrow(ApiError);
   });
 
-  it("fills an empty recovery slot, and does nothing otherwise", async () => {
+  it("fills an empty recovery slot with X-Wing, and does nothing otherwise", async () => {
     const a = await account();
     const recovery = generateUserKeypair();
+    const kemSeed = randomBytes(32);
     const api = fakeApi();
     const state = {
       hasRootKey: true,
       hasRecoveryRootKey: false,
       recoveryPublicKey: recovery.publicKey,
+      recoveryKemPublicKey: xwingPublicKey(kemSeed),
     };
     const result = await ensureRootKey(api, { ...a, state });
     const body = api.putRecoveryRootKey.mock.calls[0]![0] as unknown as {
-      recovery_encrypted_root_key: Parameters<typeof unsealRootKey>[0];
+      recovery_kem_public_key: string;
+      recovery_encrypted_root_key: PqSealedRootKeyWrap;
     };
-    expect(unsealRootKey(body.recovery_encrypted_root_key, recovery.secretKey, a.userId)).toEqual(
-      a.rootKey,
-    );
+    expect(body.recovery_kem_public_key).toBe(state.recoveryKemPublicKey);
+    expect(unsealRootKeyPq(body.recovery_encrypted_root_key, kemSeed, a.userId)).toEqual(a.rootKey);
     expect(result!.state.hasRecoveryRootKey).toBe(true);
 
     expect(

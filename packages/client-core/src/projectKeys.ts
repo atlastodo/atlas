@@ -8,19 +8,23 @@
  */
 
 import {
+  isPqSealedKey,
   unsealKey,
+  unsealKeyPq,
   unwrapProjectKey,
-  verifyDelivery,
+  verifyDeliveryFrom,
   wrapProjectKey,
   projectKeyId,
   type EncryptedPayload,
   type Keyring,
+  type PqSealedKey,
   type SealedKey,
   type WrappedProjectKey,
 } from "./crypto";
 import {
   EMPTY_KEY_TRUST,
   observeIdentity,
+  observePqIdentity,
   pinMemberKey,
   recordMintedKey,
   recordRetiredKey,
@@ -66,8 +70,10 @@ function isPayload(v: unknown): v is EncryptedPayload {
   return typeof o.iv === "string" && typeof o.ct === "string";
 }
 
-function asSealed(v: unknown): SealedKey | null {
+function asSealed(v: unknown): SealedKey | PqSealedKey | null {
   if (typeof v !== "object" || v === null) return null;
+  if (isPqSealedKey(v))
+    return { kem: "xwing", encapsulated: v.encapsulated, encryptedKey: v.encryptedKey };
   const o = v as Record<string, unknown>;
   if (typeof o.ephemeralPublicKey === "string" && isPayload(o.encryptedKey)) {
     return { ephemeralPublicKey: o.ephemeralPublicKey, encryptedKey: o.encryptedKey };
@@ -112,7 +118,9 @@ export function openProjectKeyRow(
   }
   const sealed = asSealed(value);
   const pek = sealed
-    ? unsealKey(sealed, keyring.getUserPrivateKey())
+    ? isPqSealedKey(sealed)
+      ? unsealKeyPq(sealed, keyring.getPqIdentity().kemSeed)
+      : unsealKey(sealed, keyring.getUserPrivateKey())
     : isPayload(value)
       ? unwrapProjectKey(value, keyring.getDek(), projectId)
       : null;
@@ -317,7 +325,13 @@ function checkDelivery(
   if (identity.status === "changed") return "changed";
   const signingKey = identity.pinned?.signingKey;
   if (!signingKey) return "bad";
-  const valid = verifyDelivery(signingKey, row.signature, {
+  // Once the signer's post-quantum keys are pinned, only a hybrid signature counts.
+  const pq = observePqIdentity(writer, trust, signer, {
+    kemPublicKey: row.signer_kem_public_key,
+    pqSigningKey: row.signer_pq_signing_key,
+  });
+  if (pq.status === "changed") return "changed";
+  const valid = verifyDeliveryFrom({ signingKey, pqSigningKey: pq.pqSigningKey }, row.signature, {
     projectId: row.project_id,
     recipientId: userId,
     keyId,
@@ -331,7 +345,7 @@ function checkDelivery(
   return "ok";
 }
 
-function sealedOf(encryptedPek: unknown): SealedKey | null {
+function sealedOf(encryptedPek: unknown): SealedKey | PqSealedKey | null {
   let value = encryptedPek;
   if (typeof value === "string") {
     try {

@@ -5,7 +5,8 @@ use sha2::{Digest, Sha512};
 
 use super::{
     decrypt_aes_gcm, encrypt_aes_gcm_with_iv, from_base64, from_hex, from_hex32, json_aad,
-    random_bytes, CryptoError, CryptoResult, EncryptedPayload, SealedKey,
+    ml_dsa_verify, random_bytes, CryptoError, CryptoResult, EncryptedPayload, PqIdentity,
+    PqSealedKey, SealedKey, HYBRID_SIGNATURE_BYTES,
 };
 
 pub fn signing_public_key(secret: &[u8; 32]) -> String {
@@ -55,38 +56,116 @@ pub fn unwrap_signing_key(
     Ok(secret)
 }
 
+/// A delivered project key: sealed to the recipient's X25519 key, or with X-Wing.
+#[derive(Clone, Copy)]
+pub enum DeliverySeal<'a> {
+    X25519(&'a SealedKey),
+    Xwing(&'a PqSealedKey),
+}
+
+impl<'a> From<&'a SealedKey> for DeliverySeal<'a> {
+    fn from(s: &'a SealedKey) -> Self {
+        Self::X25519(s)
+    }
+}
+
+impl<'a> From<&'a PqSealedKey> for DeliverySeal<'a> {
+    fn from(s: &'a PqSealedKey) -> Self {
+        Self::Xwing(s)
+    }
+}
+
 /// What a project key delivery signature covers.
+#[derive(Clone, Copy)]
 pub struct DeliveryFields<'a> {
     pub project_id: &'a str,
     pub recipient_id: &'a str,
     pub key_id: &'a str,
-    pub sealed: &'a SealedKey,
+    pub sealed: DeliverySeal<'a>,
 }
 
 const DELIVERY_DOMAIN: &str = "atlas-key-delivery-v1";
+const DELIVERY_DOMAIN_V2: &str = "atlas-key-delivery-v2";
 
-/// Each part length-prefixed (u32 big-endian); ids lowercased; the sealed key as bytes.
-pub fn delivery_message(f: &DeliveryFields<'_>) -> CryptoResult<Vec<u8>> {
-    let parts: [Vec<u8>; 7] = [
-        DELIVERY_DOMAIN.as_bytes().to_vec(),
-        f.project_id.to_lowercase().into_bytes(),
-        f.recipient_id.to_lowercase().into_bytes(),
-        f.key_id.as_bytes().to_vec(),
-        from_hex(&f.sealed.ephemeral_public_key)?,
-        from_base64(&f.sealed.encrypted_key.iv)?,
-        from_base64(&f.sealed.encrypted_key.ct)?,
-    ];
+fn length_prefixed(parts: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for part in parts {
         out.extend_from_slice(&(part.len() as u32).to_be_bytes());
-        out.extend_from_slice(&part);
+        out.extend_from_slice(part);
     }
-    Ok(out)
+    out
+}
+
+/// Each part length-prefixed (u32 big-endian); ids lowercased; the sealed key as bytes. Version 1
+/// covers an X25519 seal; version 2 (hybrid) names the seal's form, so neither passes for the other.
+pub fn delivery_message_v(f: &DeliveryFields<'_>, version: u8) -> CryptoResult<Vec<u8>> {
+    let head = [
+        f.project_id.to_lowercase().into_bytes(),
+        f.recipient_id.to_lowercase().into_bytes(),
+        f.key_id.as_bytes().to_vec(),
+    ];
+    let (form, kem, payload) = match f.sealed {
+        DeliverySeal::X25519(s) => (
+            "x25519",
+            from_hex(&s.ephemeral_public_key)?,
+            &s.encrypted_key,
+        ),
+        DeliverySeal::Xwing(s) => (
+            "xwing",
+            from_hex(&s.encapsulated.to_lowercase())?,
+            &s.encrypted_key,
+        ),
+    };
+    let iv = from_base64(&payload.iv)?;
+    let ct = from_base64(&payload.ct)?;
+    let mut parts = Vec::new();
+    match version {
+        1 => {
+            if form != "x25519" {
+                return Err(CryptoError::new(
+                    "a version 1 delivery is sealed with X25519",
+                ));
+            }
+            parts.push(DELIVERY_DOMAIN.as_bytes().to_vec());
+            parts.extend(head);
+            parts.push(kem);
+        }
+        2 => {
+            parts.push(DELIVERY_DOMAIN_V2.as_bytes().to_vec());
+            parts.extend(head);
+            parts.push(form.as_bytes().to_vec());
+            parts.push(kem);
+        }
+        _ => return Err(CryptoError::new("unknown delivery version")),
+    }
+    parts.push(iv);
+    parts.push(ct);
+    Ok(length_prefixed(&parts))
+}
+
+pub fn delivery_message(f: &DeliveryFields<'_>) -> CryptoResult<Vec<u8>> {
+    delivery_message_v(f, 1)
 }
 
 pub fn sign_delivery(secret: &[u8; 32], f: &DeliveryFields<'_>) -> CryptoResult<String> {
     let sig = SigningKey::from_bytes(secret).sign(&delivery_message(f)?);
     Ok(hex::encode(sig.to_bytes()))
+}
+
+/// A hybrid signature (hex): Ed25519 then ML-DSA-65 (deterministic: this client signs only for
+/// the vectors), both over the version 2 message.
+pub fn sign_delivery_hybrid_deterministic(
+    secret: &[u8; 32],
+    pq: &PqIdentity,
+    f: &DeliveryFields<'_>,
+) -> CryptoResult<String> {
+    let message = delivery_message_v(f, 2)?;
+    let mut out = SigningKey::from_bytes(secret)
+        .sign(&message)
+        .to_bytes()
+        .to_vec();
+    out.extend(pq.sign_deterministic(&message));
+    Ok(hex::encode(out))
 }
 
 /// Whether `signature` (hex) is `public_key`'s (hex) over the delivery. Never panics.
@@ -100,17 +179,54 @@ pub fn verify_delivery(public_key: &str, signature: &str, f: &DeliveryFields<'_>
     check().unwrap_or(false)
 }
 
+/// Verify a delivery against its signer's keys: once the signer's ML-DSA-65 key is known only a
+/// hybrid signature counts, and both halves must verify. Never panics.
+pub fn verify_delivery_from(
+    signing_key: &str,
+    pq_signing_key: Option<&str>,
+    signature: &str,
+    f: &DeliveryFields<'_>,
+) -> bool {
+    let Some(pq_key) = pq_signing_key else {
+        return verify_delivery(signing_key, signature, f);
+    };
+    let check = || -> Option<bool> {
+        let bytes = from_hex(&signature.to_lowercase()).ok()?;
+        if bytes.len() != HYBRID_SIGNATURE_BYTES {
+            return Some(false);
+        }
+        let message = delivery_message_v(f, 2).ok()?;
+        let key = VerifyingKey::from_bytes(&from_hex32(signing_key).ok()?).ok()?;
+        let ed: [u8; 64] = bytes[..64].try_into().ok()?;
+        Some(
+            key.verify(&message, &Signature::from_bytes(&ed)).is_ok()
+                && ml_dsa_verify(pq_key, &bytes[64..], &message),
+        )
+    };
+    check().unwrap_or(false)
+}
+
 /// One side of a safety number: an account id and its two identity public keys (hex).
 pub struct IdentityKeys<'a> {
     pub user_id: &'a str,
     pub public_key: &'a str,
     pub signing_key: &'a str,
+    /// `pq_fingerprint` of the account's post-quantum keys, when it has them (version 2).
+    pub pq_fingerprint: Option<&'a str>,
 }
 
 fn fingerprint_digits(side: &IdentityKeys<'_>) -> CryptoResult<String> {
     let mut keys = from_hex32(side.public_key)?.to_vec();
     keys.extend_from_slice(&from_hex32(side.signing_key)?);
-    let mut first = vec![0u8, 1u8];
+    // Version 2 adds the post-quantum fingerprint, so a swapped X-Wing or ML-DSA key shows too.
+    let version = match side.pq_fingerprint {
+        Some(pq) => {
+            keys.extend_from_slice(&from_hex32(pq)?);
+            2u8
+        }
+        None => 1u8,
+    };
+    let mut first = vec![0u8, version];
     first.extend_from_slice(&keys);
     first.extend_from_slice(side.user_id.to_lowercase().as_bytes());
     let mut hash = Sha512::digest(&first).to_vec();

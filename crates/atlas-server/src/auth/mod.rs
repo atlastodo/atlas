@@ -8,6 +8,7 @@ pub(crate) mod identity;
 pub mod kdf;
 pub mod passkeys;
 pub mod password;
+pub(crate) mod pq;
 mod recovery;
 pub mod root_key;
 pub mod token;
@@ -43,6 +44,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/auth/signing-key",
             get(identity::get_signing_key).put(identity::put_signing_key),
+        )
+        .route(
+            "/auth/pq-identity",
+            get(pq::get_pq_identity).put(pq::put_pq_identity),
         )
         .route("/auth/account", delete(handlers::delete_account))
         .route(

@@ -77,6 +77,11 @@ impl Keyring {
         self.signing_key = Some(secret);
     }
 
+    /// The account's post-quantum identity, derived from the DEK (docs/decisions/0007).
+    pub fn pq_identity(&self) -> super::PqIdentity {
+        super::derive_pq_identity(self.dek())
+    }
+
     pub fn signing_key(&self) -> Option<&[u8; 32]> {
         self.signing_key.as_ref()
     }

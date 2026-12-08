@@ -8,14 +8,15 @@ use serde_json::Value;
 
 use crate::api::{ApiClient, ProjectKeyRow};
 use crate::crypto::{
-    project_key_id, unseal_key, unwrap_project_key, verify_delivery, wrap_project_key, CryptoError,
-    DeliveryFields, EncryptedPayload, Keyring, SealedKey,
+    project_key_id, unseal_key, unseal_key_pq, unwrap_project_key, verify_delivery_from,
+    wrap_project_key, CryptoError, DeliveryFields, DeliverySeal, EncryptedPayload, Keyring,
+    PqSealedKey, SealedKey, XWING_CIPHERTEXT_BYTES,
 };
 use crate::error::Result;
 use crate::store::Store;
 use crate::trust::{
-    observe_identity, pin_member_key, record_minted_key, record_retired_key, IdentityStatus,
-    KeyTrust,
+    observe_identity, observe_pq_identity, pin_member_key, record_minted_key, record_retired_key,
+    IdentityStatus, KeyTrust,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -37,6 +38,42 @@ fn as_payload(v: &Value) -> Option<EncryptedPayload> {
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A delivery sealed with X-Wing: `{ kem: "xwing", encapsulated, encryptedKey }`.
+fn as_pq_sealed(v: &Value) -> Option<PqSealedKey> {
+    let encapsulated = v.get("encapsulated").and_then(Value::as_str)?;
+    if v.get("kem").and_then(Value::as_str) != Some("xwing")
+        || encapsulated.len() != XWING_CIPHERTEXT_BYTES * 2
+    {
+        return None;
+    }
+    Some(PqSealedKey {
+        kem: "xwing".into(),
+        encapsulated: encapsulated.to_owned(),
+        encrypted_key: v.get("encryptedKey").and_then(as_payload)?,
+    })
+}
+
+/// Either sealed form, owned.
+enum AnySealed {
+    X25519(SealedKey),
+    Xwing(PqSealedKey),
+}
+
+impl AnySealed {
+    fn parse(v: &Value) -> Option<Self> {
+        as_pq_sealed(v)
+            .map(Self::Xwing)
+            .or_else(|| as_sealed(v).map(Self::X25519))
+    }
+
+    fn seal(&self) -> DeliverySeal<'_> {
+        match self {
+            Self::X25519(s) => s.into(),
+            Self::Xwing(s) => s.into(),
+        }
+    }
 }
 
 fn as_sealed(v: &Value) -> Option<SealedKey> {
@@ -69,7 +106,7 @@ fn parsed(encrypted_pek: &Value) -> Option<Value> {
 }
 
 pub fn is_sealed_key_row(encrypted_pek: &Value) -> bool {
-    parsed(encrypted_pek).is_some_and(|v| as_sealed(&v).is_some())
+    parsed(encrypted_pek).is_some_and(|v| AnySealed::parse(&v).is_some())
 }
 
 /// Open a key row: a sealed delivery with the X25519 key, an own copy with the DEK.
@@ -80,7 +117,9 @@ pub fn open_project_key_row(
 ) -> Result<[u8; 32], CryptoError> {
     let shape = || CryptoError::new("unrecognised project key shape");
     let value = parsed(encrypted_pek).ok_or_else(shape)?;
-    let pek = if let Some(sealed) = as_sealed(&value) {
+    let pek = if let Some(sealed) = as_pq_sealed(&value) {
+        unseal_key_pq(&sealed, &keyring.pq_identity().kem_seed)?
+    } else if let Some(sealed) = as_sealed(&value) {
         let secret = keyring
             .private_key()
             .ok_or_else(|| CryptoError::new("User private key not unlocked in Keyring"))?;
@@ -120,10 +159,22 @@ fn check_delivery(
     if signer == user_id || row.key_id != key_id {
         return Verdict::Bad;
     }
-    let Some(sealed) = parsed(&row.encrypted_pek).and_then(|v| as_sealed(&v)) else {
+    let Some(sealed) = parsed(&row.encrypted_pek).and_then(|v| AnySealed::parse(&v)) else {
         return Verdict::Bad;
     };
     let mut store = store;
+    // Once the signer's post-quantum keys are pinned only a hybrid signature counts, and keys the
+    // server stripped or swapped read as a changed identity.
+    let pq = observe_pq_identity(
+        store.as_deref_mut(),
+        trust,
+        signer,
+        row.signer_kem_public_key.as_deref(),
+        row.signer_pq_signing_key.as_deref(),
+    );
+    if pq.status == IdentityStatus::Changed {
+        return Verdict::Changed;
+    }
     let (status, pinned) = observe_identity(
         store.as_deref_mut(),
         trust,
@@ -144,9 +195,14 @@ fn check_delivery(
         project_id: &row.project_id,
         recipient_id: user_id,
         key_id,
-        sealed: &sealed,
+        sealed: sealed.seal(),
     };
-    if !verify_delivery(signing_key, signature, &fields) {
+    if !verify_delivery_from(
+        signing_key,
+        pq.pq_signing_key.as_deref(),
+        signature,
+        &fields,
+    ) {
         return Verdict::Bad;
     }
     let pin = format!("{}:{signer}", row.project_id);

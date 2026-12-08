@@ -600,8 +600,8 @@ async fn list_returns_every_own_row_and_the_canonical_key() {
         .map(|k| {
             assert_eq!(
                 k.as_object().unwrap().len(),
-                8,
-                "project_id, key_id, kind, encrypted_pek and the signature fields: {k}"
+                10,
+                "project_id, key_id, kind, encrypted_pek, the signature and the signer's keys: {k}"
             );
             (
                 k["project_id"].as_str().unwrap().to_string(),

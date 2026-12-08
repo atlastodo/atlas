@@ -1,7 +1,8 @@
 //! E2EE project-key distribution: the key-material exchange sharing needs and sync cannot carry.
 //!
 //! `project_keys` is an append-only history per `(project, user, key_id)`. A `wrapped` row is the
-//! user's own copy; a `sealed` row is an owner's signed delivery sealed to the user's X25519 key.
+//! user's own copy; a `sealed` row is an owner's signed delivery sealed to the user's X25519 key,
+//! or with X-Wing to their post-quantum key ([`crate::auth::pq`]).
 //! A shared project has one canonical key ([`CANONICAL_KEYS`]); when a key holder leaves, a
 //! rotation is requested ([`request_rotations`]) and an owner completes it. Details are in
 //! `docs/architecture.md`.
@@ -86,17 +87,13 @@ fn validate_key_id(key_id: &str) -> AppResult<()> {
     }
 }
 
-/// An Ed25519 signature: 64 bytes as 128 lowercase hex characters. Only the shape is checked;
-/// recipients verify it.
+/// An Ed25519 signature (64 bytes) or a hybrid Ed25519 + ML-DSA-65 one, in lowercase hex. Only the
+/// shape is checked; recipients verify it.
 fn validate_signature(signature: Option<&str>) -> AppResult<&str> {
     match signature {
-        Some(sig)
-            if sig.len() == 128 && sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            Ok(sig)
-        }
+        Some(sig) if crate::auth::pq::is_delivery_signature(sig) => Ok(sig),
         _ => Err(AppError::BadRequest(
-            "a key delivery needs a signature of 128 lowercase hex characters".into(),
+            "a key delivery needs an Ed25519 or hybrid signature in lowercase hex".into(),
         )),
     }
 }
@@ -234,6 +231,8 @@ pub struct ProjectKeyRow {
     pub signed_by: Option<Uuid>,
     pub signer_public_key: Option<String>,
     pub signer_signing_key: Option<String>,
+    pub signer_kem_public_key: Option<String>,
+    pub signer_pq_signing_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,7 +252,9 @@ async fn list_project_keys(
     user.require_app(crate::auth::root_key::TODO_APP)?;
     let keys = sqlx::query_as::<_, ProjectKeyRow>(
         "SELECT pk.project_id, pk.key_id, pk.kind, pk.encrypted_pek, pk.signature, pk.signed_by,
-                s.public_key AS signer_public_key, s.signing_public_key AS signer_signing_key
+                s.public_key AS signer_public_key, s.signing_public_key AS signer_signing_key,
+                s.kem_public_key AS signer_kem_public_key,
+                s.pq_signing_public_key AS signer_pq_signing_key
            FROM project_keys pk LEFT JOIN users s ON s.id = pk.signed_by
           WHERE pk.user_id = $1
           ORDER BY pk.project_id, pk.created_at, pk.key_id",
@@ -292,6 +293,8 @@ pub struct MissingKey {
     pub project_id: Uuid,
     pub user_id: Uuid,
     pub public_key: Option<String>,
+    pub kem_public_key: Option<String>,
+    pub pq_signing_public_key: Option<String>,
     pub key_id: String,
 }
 
@@ -313,7 +316,8 @@ async fn list_missing_keys(
                              WHERE mine.project_id = r.project_id AND mine.user_id = $1
                                AND mine.key_id = r.key_id AND mine.kind = 'wrapped')
          )
-         SELECT pm.project_id, pm.user_id, u.public_key, w.key_id
+         SELECT pm.project_id, pm.user_id, u.public_key, u.kem_public_key, u.pq_signing_public_key,
+                w.key_id
            FROM project_members me
            JOIN wanted w ON w.project_id = me.project_id
            JOIN project_members pm

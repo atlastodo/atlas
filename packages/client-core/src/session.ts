@@ -22,6 +22,9 @@ export interface Session {
    */
   kdf?: PasswordKdf;
   signingPublicKey?: string;
+  /** The published post-quantum keys (docs/decisions/0007). */
+  kemPublicKey?: string;
+  pqSigningPublicKey?: string;
   encryptedSigningKey?: { iv: string; ct: string };
   isE2ee?: boolean;
   /**
@@ -35,6 +38,7 @@ export interface Session {
   appKeys?: AppKeyRow[];
   hasRecoveryRootKey?: boolean;
   recoveryPublicKey?: string;
+  recoveryKemPublicKey?: string;
   dek?: string;
   privateKey?: string;
   signingKey?: string;
@@ -63,6 +67,8 @@ export function sessionFromAuth(auth: AuthResponse): Session {
   const kdf = authKdf(auth);
   if (kdf) session.kdf = kdf;
   if (auth.signing_public_key !== undefined) session.signingPublicKey = auth.signing_public_key;
+  if (auth.kem_public_key) session.kemPublicKey = auth.kem_public_key;
+  if (auth.pq_signing_public_key) session.pqSigningPublicKey = auth.pq_signing_public_key;
   if (auth.encrypted_signing_key !== undefined)
     session.encryptedSigningKey = auth.encrypted_signing_key;
   if (auth.is_e2ee !== undefined) session.isE2ee = auth.is_e2ee;
@@ -75,6 +81,7 @@ export function sessionFromAuth(auth: AuthResponse): Session {
   }
   if (auth.encrypted_root_key !== undefined) session.encryptedRootKey = auth.encrypted_root_key;
   if (auth.recovery_public_key !== undefined) session.recoveryPublicKey = auth.recovery_public_key;
+  if (auth.recovery_kem_public_key) session.recoveryKemPublicKey = auth.recovery_kem_public_key;
   return session;
 }
 

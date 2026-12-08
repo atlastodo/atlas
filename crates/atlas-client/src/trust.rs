@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use atlas_core::EntityKind;
 use serde_json::Value;
 
+use crate::crypto::{is_ml_dsa65_public_key, is_xwing_public_key, pq_fingerprint};
 use crate::store::Store;
 
 pub const KEY_TRUST_ID: &str = "00000000-0000-4000-8000-00000000e2ee";
@@ -25,6 +26,8 @@ pub struct KeyTrust {
     pub minted: Vec<(String, String)>,
     pub pins: BTreeMap<String, String>,
     pub identities: BTreeMap<String, PinnedIdentity>,
+    /// User id to the pinned `pq_fingerprint` of their post-quantum keys (`pq:<user>`).
+    pub pq_identities: BTreeMap<String, String>,
     pub verified: BTreeMap<String, String>,
     pub retired: BTreeSet<String>,
 }
@@ -87,6 +90,10 @@ pub fn read_key_trust(store: &Store) -> KeyTrust {
         } else if let Some(u) = field.strip_prefix("identity:") {
             if let Some(identity) = text.and_then(parse_identity) {
                 t.identities.insert(u.to_owned(), identity);
+            }
+        } else if let Some(u) = field.strip_prefix("pq:") {
+            if let Some(f) = text.filter(|f| is_hex64(f)) {
+                t.pq_identities.insert(u.to_owned(), f.to_owned());
             }
         } else if let Some(u) = field.strip_prefix("verified:") {
             if let Some(k) = text {
@@ -200,4 +207,67 @@ pub fn observe_identity(
         return (IdentityStatus::Trusted, Some(identity));
     }
     (IdentityStatus::Trusted, Some(pinned))
+}
+
+/// What `observe_pq_identity` concluded: the keys to use when trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqObservation {
+    pub status: IdentityStatus,
+    pub kem_public_key: Option<String>,
+    pub pq_signing_key: Option<String>,
+}
+
+/// Compare the post-quantum keys published for `user_id` with the pinned fingerprint, pinning on
+/// first use (`observePqIdentity`). Once pinned, missing or different keys are `Changed`: the
+/// server cannot strip them to force a classical seal or an Ed25519-only signature. `Unknown` is
+/// an account that never published any. With no store, nothing is pinned.
+pub fn observe_pq_identity(
+    store: Option<&mut Store>,
+    trust: &KeyTrust,
+    user_id: &str,
+    kem_public_key: Option<&str>,
+    pq_signing_key: Option<&str>,
+) -> PqObservation {
+    let kem = kem_public_key.map(str::to_lowercase);
+    let sig = pq_signing_key.map(str::to_lowercase);
+    let fingerprint = match (&kem, &sig) {
+        (Some(k), Some(s)) if is_xwing_public_key(k) && is_ml_dsa65_public_key(s) => {
+            pq_fingerprint(k, s).ok()
+        }
+        _ => None,
+    };
+    let field = format!("pq:{user_id}");
+    let pinned = match store.as_deref() {
+        Some(s) => s
+            .get(EntityKind::Preference, KEY_TRUST_ID)
+            .and_then(|f| f.get(&field).and_then(Value::as_str).map(str::to_owned))
+            .filter(|f| is_hex64(f)),
+        None => trust.pq_identities.get(user_id).cloned(),
+    };
+    let none = |status| PqObservation {
+        status,
+        kem_public_key: None,
+        pq_signing_key: None,
+    };
+    let Some(pinned) = pinned else {
+        let Some(fingerprint) = fingerprint else {
+            return none(IdentityStatus::Unknown);
+        };
+        if let Some(s) = store {
+            write(s, &field, fingerprint.into());
+        }
+        return PqObservation {
+            status: IdentityStatus::Trusted,
+            kem_public_key: kem,
+            pq_signing_key: sig,
+        };
+    };
+    if fingerprint.as_deref() != Some(pinned.as_str()) {
+        return none(IdentityStatus::Changed);
+    }
+    PqObservation {
+        status: IdentityStatus::Trusted,
+        kem_public_key: kem,
+        pq_signing_key: sig,
+    }
 }

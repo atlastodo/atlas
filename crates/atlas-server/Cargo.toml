@@ -40,6 +40,8 @@ hmac = "0.13"
 hkdf = "0.13"
 aes-gcm = "0.11"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
+# X-Wing (ML-KEM-768 + X25519) for post-quantum recovery challenges (docs/decisions/0007).
+x-wing = "0.1.1"
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }

@@ -274,6 +274,7 @@ fn root_key_vectors() {
                     &wrap(slot),
                     &h32(v, "recovery_wrap_key"),
                     &h32(v, "recovery_secret_key"),
+                    None,
                     user
                 )
                 .unwrap(),
@@ -329,7 +330,7 @@ fn identity_vectors() {
         project_id: s(fields, "projectId"),
         recipient_id: s(fields, "recipientId"),
         key_id: s(fields, "keyId"),
-        sealed: &sealed,
+        sealed: (&sealed).into(),
     };
     assert_eq!(
         hex::encode(delivery_message(&delivery).unwrap()),
@@ -368,11 +369,13 @@ fn identity_vectors() {
         user_id: &a.0,
         public_key: &a.1,
         signing_key: &a.2,
+        pq_fingerprint: None,
     };
     let kb = IdentityKeys {
         user_id: &b.0,
         public_key: &b.1,
         signing_key: &b.2,
+        pq_fingerprint: None,
     };
     assert_eq!(safety_number(&ka, &kb).unwrap(), s(n, "number"));
     assert_eq!(safety_number(&kb, &ka).unwrap(), s(n, "number"));
@@ -578,4 +581,182 @@ fn field_v3_and_tag_vectors() {
             s(v, "tag")
         );
     }
+}
+
+#[test]
+fn pq_vectors() {
+    let f = fixture("pq_vectors.json");
+    let h = |v: &Value, k: &str| from_hex(s(v, k)).unwrap();
+
+    let id = &f["identity"];
+    let pq = derive_pq_identity(&h32(id, "app_key"));
+    assert_eq!(hex::encode(pq.kem_seed), s(id, "kem_seed"));
+    assert_eq!(pq.kem_public_key, s(id, "kem_public_key"));
+    assert_eq!(pq.signing_public_key, s(id, "pq_signing_public_key"));
+    assert_eq!(
+        pq_fingerprint(&pq.kem_public_key, &pq.signing_public_key).unwrap(),
+        s(id, "fingerprint")
+    );
+    assert!(is_xwing_public_key(&pq.kem_public_key));
+    assert!(is_ml_dsa65_public_key(&pq.signing_public_key));
+
+    let r = &f["recovery"];
+    let keys = derive_recovery_keys(s(r, "phrase"), s(r, "salt")).unwrap();
+    assert_eq!(hex::encode(keys.kem_seed), s(r, "kem_seed"));
+    assert_eq!(keys.kem_public_key, s(r, "kem_public_key"));
+
+    let x = &f["xwing"];
+    assert_eq!(xwing_public_key(&h32(x, "seed")), s(x, "public_key"));
+
+    let m = &f["mldsa65"];
+    assert_eq!(ml_dsa_public_key(&h32(m, "seed")), s(m, "public_key"));
+    let (msg, sig) = (h(m, "message"), h(m, "signature"));
+    assert!(ml_dsa_verify(s(m, "public_key"), &sig, &msg));
+    assert!(!ml_dsa_verify(s(m, "public_key"), &sig, b"another message"));
+    assert!(!ml_dsa_verify(s(m, "public_key"), &sig[1..], &msg));
+
+    let v = &f["seal"];
+    let rand: [u8; 64] = h(v, "encapsulation_randomness").try_into().unwrap();
+    let iv: [u8; 12] = h(v, "iv").try_into().unwrap();
+    let sealed: PqSealedKey = serde_json::from_value(v["sealed"].clone()).unwrap();
+    assert_eq!(
+        seal_key_pq_with(&h(v, "key"), s(x, "public_key"), rand, iv).unwrap(),
+        sealed
+    );
+    assert_eq!(
+        unseal_key_pq(&sealed, &h32(v, "recipient_seed")).unwrap(),
+        h(v, "key")
+    );
+    assert!(unseal_key_pq(&sealed, &[7; 32]).is_err());
+
+    let v = &f["root_seal"];
+    let rand: [u8; 64] = h(v, "encapsulation_randomness").try_into().unwrap();
+    let iv: [u8; 12] = h(v, "iv").try_into().unwrap();
+    let wrap: RootKeyWrap = serde_json::from_value(v["wrap"].clone()).unwrap();
+    let user = s(v, "user_id");
+    assert_eq!(
+        seal_root_key_pq_with(&h32(v, "root_key"), &keys.kem_public_key, user, rand, iv).unwrap(),
+        wrap
+    );
+    assert_eq!(
+        unseal_root_key_pq(&wrap, &keys.kem_seed, user).unwrap(),
+        h32(v, "root_key")
+    );
+    assert!(unseal_root_key_pq(
+        &wrap,
+        &keys.kem_seed,
+        "0190a6f0-0000-7000-8000-00000000b002"
+    )
+    .is_err());
+    // Padded with a stand-in epk as the server sends it, it still opens; a stand-in kem/enc on a
+    // phrase-form slot falls through to the phrase.
+    let padded = RootKeyWrap {
+        epk: Some("ab".repeat(32)),
+        ..wrap.clone()
+    };
+    assert_eq!(
+        open_recovery_slot(
+            &padded,
+            &keys.wrap_key,
+            &keys.auth_secret_key,
+            Some(&keys.kem_seed),
+            user
+        )
+        .unwrap(),
+        h32(v, "root_key")
+    );
+    let phrase_form = wrap_root_key(&h32(v, "root_key"), &keys.wrap_key, user, "recovery").unwrap();
+    let stand_in = RootKeyWrap {
+        epk: Some("ab".repeat(32)),
+        kem: Some("xwing".into()),
+        enc: Some("cd".repeat(XWING_CIPHERTEXT_BYTES)),
+        ..phrase_form
+    };
+    assert_eq!(
+        open_recovery_slot(
+            &stand_in,
+            &keys.wrap_key,
+            &keys.auth_secret_key,
+            Some(&keys.kem_seed),
+            user
+        )
+        .unwrap(),
+        h32(v, "root_key")
+    );
+
+    let d = &f["delivery"];
+    let fields = &d["fields"];
+    let delivery = DeliveryFields {
+        project_id: s(fields, "projectId"),
+        recipient_id: s(fields, "recipientId"),
+        key_id: s(fields, "keyId"),
+        sealed: (&sealed).into(),
+    };
+    assert_eq!(
+        hex::encode(delivery_message_v(&delivery, 2).unwrap()),
+        s(d, "message")
+    );
+    assert!(delivery_message_v(&delivery, 1).is_err());
+    let secret = h32(d, "signing_secret_key");
+    assert_eq!(
+        sign_delivery_hybrid_deterministic(&secret, &pq, &delivery).unwrap(),
+        s(d, "signature")
+    );
+    let ed = s(d, "signing_public_key");
+    let sig = s(d, "signature");
+    assert!(verify_delivery_from(
+        ed,
+        Some(&pq.signing_public_key),
+        sig,
+        &delivery
+    ));
+    // Once the signer's ML-DSA key is known, an Ed25519 signature alone does not count.
+    assert!(!verify_delivery_from(
+        ed,
+        Some(&pq.signing_public_key),
+        &sig[..128],
+        &delivery
+    ));
+    let moved = DeliveryFields {
+        recipient_id: "0190a6f0-0000-7000-8000-0000000000e2",
+        ..delivery
+    };
+    assert!(!verify_delivery_from(
+        ed,
+        Some(&pq.signing_public_key),
+        sig,
+        &moved
+    ));
+    let other = derive_pq_identity(&[9; 32]);
+    assert!(!verify_delivery_from(
+        ed,
+        Some(&other.signing_public_key),
+        sig,
+        &delivery
+    ));
+
+    let n = &f["safety_number"];
+    let side = |v: &Value| -> (String, String, String, Option<String>) {
+        (
+            s(v, "userId").into(),
+            s(v, "publicKey").into(),
+            s(v, "signingKey").into(),
+            v["pqFingerprint"].as_str().map(String::from),
+        )
+    };
+    let (a, b) = (side(&n["a"]), side(&n["b"]));
+    let ka = IdentityKeys {
+        user_id: &a.0,
+        public_key: &a.1,
+        signing_key: &a.2,
+        pq_fingerprint: a.3.as_deref(),
+    };
+    let kb = IdentityKeys {
+        user_id: &b.0,
+        public_key: &b.1,
+        signing_key: &b.2,
+        pq_fingerprint: b.3.as_deref(),
+    };
+    assert_eq!(safety_number(&ka, &kb).unwrap(), s(n, "number"));
+    assert_eq!(safety_number(&kb, &ka).unwrap(), s(n, "number"));
 }

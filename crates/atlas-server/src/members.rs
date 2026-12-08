@@ -436,6 +436,9 @@ pub struct MemberView {
     /// numbers from. The signing key is null until the member's client uploaded one.
     pub public_key: Option<String>,
     pub signing_public_key: Option<String>,
+    /// The member's post-quantum keys ([`crate::auth::pq`]); null until their client published them.
+    pub kem_public_key: Option<String>,
+    pub pq_signing_public_key: Option<String>,
 }
 
 /// The [`MemberView`] query; `filter` is the WHERE clause body (plus any ORDER BY).
@@ -448,7 +451,7 @@ fn member_view_sql(filter: &str) -> String {
                             ON c.project_id = pk.project_id AND c.key_id = pk.key_id
                          WHERE pk.project_id = pm.project_id AND pk.user_id = pm.user_id
                            AND pk.kind = 'wrapped') AS has_key,
-                u.public_key, u.signing_public_key
+                u.public_key, u.signing_public_key, u.kem_public_key, u.pq_signing_public_key
          FROM project_members pm JOIN users u ON u.id = pm.user_id
          WHERE {filter}",
         canonical = crate::projects::CANONICAL_KEYS,

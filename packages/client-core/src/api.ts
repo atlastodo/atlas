@@ -52,6 +52,7 @@ import {
   type KeyScope,
   type PasswordKdf,
   type SealedInvitePreview,
+  type PqSealedKey,
   type SealedKey,
   type WrappedProjectKey,
 } from "./crypto";
@@ -788,6 +789,10 @@ export class ApiClient {
     kdf?: PasswordKdf;
     signingPublicKey?: string;
     encryptedSigningKey?: { v?: number; iv: string; ct: string };
+    /** The post-quantum keys (docs/decisions/0007): X-Wing and ML-DSA-65 from the DEK, X-Wing from the phrase. */
+    kemPublicKey?: string;
+    pqSigningPublicKey?: string;
+    recoveryKemPublicKey?: string;
     /** The account root key (see `newAccountRoot`): the client-chosen id its wraps bind, its slots and app keys. */
     root?: {
       userId: string;
@@ -815,6 +820,9 @@ export class ApiClient {
       ...(req.kdf ? kdfToWire(req.kdf) : {}),
       signing_public_key: req.signingPublicKey,
       encrypted_signing_key: req.encryptedSigningKey,
+      kem_public_key: req.kemPublicKey,
+      pq_signing_public_key: req.pqSigningPublicKey,
+      recovery_kem_public_key: req.recoveryKemPublicKey,
       ...(req.root
         ? {
             user_id: req.root.userId,
@@ -906,6 +914,31 @@ export class ApiClient {
       ...(proof?.reauthToken ? { reauth_token: proof.reauthToken } : {}),
     });
   }
+  /** The account's published post-quantum keys (docs/decisions/0007); nulls until set. */
+  getPqIdentity(): Promise<{
+    kem_public_key: string | null;
+    pq_signing_public_key: string | null;
+  }> {
+    return this.request("GET", "/auth/pq-identity");
+  }
+
+  /**
+   * Write-once like `putSigningKey`: 409 `pq_identity_already_set` for different keys, and the
+   * first install needs `proof` unless this session signed in within the last few minutes.
+   */
+  putPqIdentity(
+    kemPublicKey: string,
+    pqSigningPublicKey: string,
+    proof?: SigningKeyProof,
+  ): Promise<void> {
+    return this.request("PUT", "/auth/pq-identity", {
+      kem_public_key: kemPublicKey,
+      pq_signing_public_key: pqSigningPublicKey,
+      ...(proof?.currentPassword ? { current_password: proof.currentPassword } : {}),
+      ...(proof?.reauthToken ? { reauth_token: proof.reauthToken } : {}),
+    });
+  }
+
   logout(refreshToken: string | undefined = this.refreshToken): Promise<void> {
     if (!refreshToken) return Promise.resolve();
     return this.request("POST", "/auth/logout", { refresh_token: refreshToken });
@@ -1057,7 +1090,7 @@ export class ApiClient {
   putMemberProjectKey(
     projectId: string,
     memberId: string,
-    sealed: SealedKey,
+    sealed: SealedKey | PqSealedKey,
     keyId: string,
     signature: string,
   ): Promise<void> {
