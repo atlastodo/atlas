@@ -857,7 +857,7 @@ async fn the_recovery_lookup_does_not_tell_a_migrated_account_or_its_slot_form()
     let unknown = format!("root-{}@example.com", Uuid::now_v7());
 
     let reference = shape(&recovery_keys(&router, &phrase_form.email).await);
-    for email in [&sealed_form.email, &legacy.email, &unknown] {
+    for email in [&sealed_form.email, &legacy.email] {
         assert_eq!(
             shape(&recovery_keys(&router, email).await),
             reference,
@@ -865,6 +865,20 @@ async fn the_recovery_lookup_does_not_tell_a_migrated_account_or_its_slot_form()
         );
     }
     let dummy = recovery_keys(&router, &unknown).await;
+    let mut dummy_shape = shape(&dummy);
+    // An unknown address gets a version 2 or version 3 challenge by address (see `auth.rs`);
+    // every other field — in particular the root-key slot — must match the reference shape.
+    let version = dummy["recovery_key_version"].as_u64().unwrap();
+    assert!(
+        [2, 3].contains(&version),
+        "unexpected dummy version {version}"
+    );
+    if version == 3 {
+        assert_eq!(dummy["challenge"]["sealed"]["kem"], "xwing");
+        dummy_shape["recovery_key_version"] = reference["recovery_key_version"].clone();
+        dummy_shape["challenge"] = reference["challenge"].clone();
+    }
+    assert_eq!(dummy_shape, reference, "{unknown}");
     let again = recovery_keys(&router, &unknown).await;
     for field in ["user_id", "recovery_encrypted_root_key", "todo_app_key"] {
         assert_eq!(dummy[field], again[field], "{field} is deterministic");
