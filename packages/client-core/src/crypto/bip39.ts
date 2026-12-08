@@ -1,3 +1,4 @@
+import { deriveRecoveryKemSeed, xwingPublicKey } from "./pq";
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -45,10 +46,17 @@ export function deriveRecoveryAuthKeypair(phrase: string, saltHex: string): User
 export function deriveRecoveryKeys(
   phrase: string,
   saltHex: string,
-): { wrapKey: Uint8Array; auth: UserKeypair } {
+): { wrapKey: Uint8Array; auth: UserKeypair; kem: { seed: Uint8Array; publicKey: string } } {
   const seed = recoverySeed(phrase);
   const salt = hexToBytes(saltHex);
   const wrapKey = hkdf(sha256, seed, salt, utf8ToBytes("atlas-recovery-v1"), 32);
   const secretKey = hkdf(sha256, seed, salt, utf8ToBytes("atlas-recovery-auth-v1"), 32);
-  return { wrapKey, auth: { secretKey, publicKey: bytesToHex(x25519.getPublicKey(secretKey)) } };
+  // The post-quantum recovery key (version 3 challenges, sealed recovery slots): from the seed,
+  // not from the X25519 secret, whose public half is published.
+  const kemSeed = deriveRecoveryKemSeed(seed, salt);
+  return {
+    wrapKey,
+    auth: { secretKey, publicKey: bytesToHex(x25519.getPublicKey(secretKey)) },
+    kem: { seed: kemSeed, publicKey: xwingPublicKey(kemSeed) },
+  };
 }

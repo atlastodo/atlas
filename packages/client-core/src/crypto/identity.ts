@@ -13,6 +13,14 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha512 } from "@noble/hashes/sha2.js";
 import { decryptAesGcm, encryptAesGcm } from "./aes";
 import { sealKey, type SealedKey } from "./asym";
+import {
+  HYBRID_SIGNATURE_BYTES,
+  isPqSealedKey,
+  mlDsaSign,
+  mlDsaVerify,
+  sealKeyPq,
+  type PqSealedKey,
+} from "./pq";
 import { base64ToBytes, bytesToHex, hexToBytes, utf8ToBytes } from "./utils";
 
 export interface SigningKeypair {
@@ -63,10 +71,11 @@ export interface DeliveryFields {
   projectId: string;
   recipientId: string;
   keyId: string;
-  sealed: SealedKey;
+  sealed: SealedKey | PqSealedKey;
 }
 
 const DELIVERY_DOMAIN = "atlas-key-delivery-v1";
+const DELIVERY_DOMAIN_V2 = "atlas-key-delivery-v2";
 
 function lengthPrefixed(parts: Uint8Array[]): Uint8Array {
   const total = parts.reduce((n, p) => n + 4 + p.length, 0);
@@ -83,53 +92,117 @@ function lengthPrefixed(parts: Uint8Array[]): Uint8Array {
 
 /**
  * The signed bytes: each field length-prefixed (u32 big-endian) so no two deliveries encode alike;
- * ids lowercased; the sealed key as bytes, not JSON.
+ * ids lowercased; the sealed key as bytes, not JSON. Version 1 (Ed25519 alone) covers only an
+ * X25519 seal; version 2 (hybrid) names the seal's form, so neither can pass for the other.
  */
-export function deliveryMessage(fields: DeliveryFields): Uint8Array {
-  return lengthPrefixed([
-    utf8ToBytes(DELIVERY_DOMAIN),
+export function deliveryMessage(fields: DeliveryFields, version: 1 | 2 = 1): Uint8Array {
+  const head = [
     utf8ToBytes(fields.projectId.toLowerCase()),
     utf8ToBytes(fields.recipientId.toLowerCase()),
     utf8ToBytes(fields.keyId),
-    hexToBytes(fields.sealed.ephemeralPublicKey),
-    base64ToBytes(fields.sealed.encryptedKey.iv),
-    base64ToBytes(fields.sealed.encryptedKey.ct),
-  ]);
+  ];
+  const { sealed } = fields;
+  const body = isPqSealedKey(sealed)
+    ? [utf8ToBytes("xwing"), hexToBytes(sealed.encapsulated.toLowerCase())]
+    : [utf8ToBytes("x25519"), hexToBytes(sealed.ephemeralPublicKey)];
+  const box = [base64ToBytes(sealed.encryptedKey.iv), base64ToBytes(sealed.encryptedKey.ct)];
+  if (version === 1) {
+    if (isPqSealedKey(sealed)) throw new Error("a version 1 delivery is sealed with X25519");
+    return lengthPrefixed([utf8ToBytes(DELIVERY_DOMAIN), ...head, body[1]!, ...box]);
+  }
+  return lengthPrefixed([utf8ToBytes(DELIVERY_DOMAIN_V2), ...head, ...body, ...box]);
 }
 
 export function signDelivery(secretKey: Uint8Array, fields: DeliveryFields): string {
-  return bytesToHex(ed25519.sign(deliveryMessage(fields), secretKey));
+  return bytesToHex(ed25519.sign(deliveryMessage(fields, 1), secretKey));
 }
 
+/**
+ * A hybrid delivery signature (hex): Ed25519 then ML-DSA-65, both over the version 2 message.
+ * `deterministic` (ML-DSA without fresh randomness) is for the vectors only.
+ */
+export function signDeliveryHybrid(
+  secretKey: Uint8Array,
+  pqSecretKey: Uint8Array,
+  fields: DeliveryFields,
+  deterministic = false,
+): string {
+  const message = deliveryMessage(fields, 2);
+  const out = new Uint8Array(HYBRID_SIGNATURE_BYTES);
+  out.set(ed25519.sign(message, secretKey), 0);
+  out.set(mlDsaSign(pqSecretKey, message, deterministic), 64);
+  return bytesToHex(out);
+}
+
+/** Version 1 only: an Ed25519 signature over an X25519 delivery. */
 export function verifyDelivery(
   publicKey: string,
   signature: string,
   fields: DeliveryFields,
 ): boolean {
   try {
-    return ed25519.verify(hexToBytes(signature), deliveryMessage(fields), hexToBytes(publicKey));
+    if (isPqSealedKey(fields.sealed) || signature.length !== 128) return false;
+    return ed25519.verify(hexToBytes(signature), deliveryMessage(fields, 1), hexToBytes(publicKey));
   } catch {
     return false;
   }
 }
 
+/**
+ * Verify a delivery against the signer's pinned keys. Once a post-quantum signing key is pinned
+ * only a hybrid signature counts, so a server cannot strip the ML-DSA half; a hybrid signature
+ * counts only when both halves verify.
+ */
+export function verifyDeliveryFrom(
+  signer: { signingKey: string; pqSigningKey?: string | null },
+  signature: string,
+  fields: DeliveryFields,
+): boolean {
+  if (!signer.pqSigningKey) return verifyDelivery(signer.signingKey, signature, fields);
+  try {
+    const bytes = hexToBytes(signature);
+    if (bytes.length !== HYBRID_SIGNATURE_BYTES) return false;
+    const message = deliveryMessage(fields, 2);
+    return (
+      ed25519.verify(bytes.subarray(0, 64), message, hexToBytes(signer.signingKey)) &&
+      mlDsaVerify(signer.pqSigningKey, bytes.subarray(64), message)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Seal and sign a project key for a member. With the member's X-Wing key it is sealed with X-Wing,
+ * else with X25519; with the sender's ML-DSA-65 key it is signed hybrid, else with Ed25519 alone
+ * (which covers only an X25519 seal).
+ */
 export function sealDelivery(
   pek: Uint8Array,
   opts: {
     projectId: string;
     recipientId: string;
     recipientPublicKey: string;
+    /** The member's X-Wing key; when set, the delivery is sealed with it. */
+    recipientKemPublicKey?: string | null;
     keyId: string;
     signingKey: Uint8Array;
+    /** The sender's ML-DSA-65 secret key; when set, the signature is hybrid. */
+    pqSigningKey?: Uint8Array | null;
   },
-): { sealed: SealedKey; signature: string } {
-  const sealed = sealKey(pek, opts.recipientPublicKey);
-  const signature = signDelivery(opts.signingKey, {
+): { sealed: SealedKey | PqSealedKey; signature: string } {
+  const sealed = opts.recipientKemPublicKey
+    ? sealKeyPq(pek, opts.recipientKemPublicKey)
+    : sealKey(pek, opts.recipientPublicKey);
+  const fields = {
     projectId: opts.projectId,
     recipientId: opts.recipientId,
     keyId: opts.keyId,
     sealed,
-  });
+  };
+  const signature = opts.pqSigningKey
+    ? signDeliveryHybrid(opts.signingKey, opts.pqSigningKey, fields)
+    : signDelivery(opts.signingKey, fields);
   return { sealed, signature };
 }
 
@@ -137,20 +210,27 @@ export interface IdentityKeys {
   userId: string;
   publicKey: string;
   signingKey: string;
+  /** `pqFingerprint` of the account's post-quantum keys, when it has them (version 2). */
+  pqFingerprint?: string | null;
 }
 
 const SAFETY_NUMBER_VERSION = new Uint8Array([0, 1]);
+const SAFETY_NUMBER_VERSION_PQ = new Uint8Array([0, 2]);
 const SAFETY_NUMBER_ITERATIONS = 5200;
 
 function fingerprintDigits(side: IdentityKeys): string {
-  const keys = new Uint8Array(64);
+  // Version 2 adds the post-quantum fingerprint, so a swapped X-Wing or ML-DSA key shows too.
+  const pq = side.pqFingerprint ? hexToBytes(side.pqFingerprint) : null;
+  const version = pq ? SAFETY_NUMBER_VERSION_PQ : SAFETY_NUMBER_VERSION;
+  const keys = new Uint8Array(pq ? 96 : 64);
   keys.set(hexToBytes(side.publicKey), 0);
   keys.set(hexToBytes(side.signingKey), 32);
+  if (pq) keys.set(pq, 64);
   const id = utf8ToBytes(side.userId.toLowerCase());
-  const first = new Uint8Array(SAFETY_NUMBER_VERSION.length + keys.length + id.length);
-  first.set(SAFETY_NUMBER_VERSION, 0);
-  first.set(keys, SAFETY_NUMBER_VERSION.length);
-  first.set(id, SAFETY_NUMBER_VERSION.length + keys.length);
+  const first = new Uint8Array(version.length + keys.length + id.length);
+  first.set(version, 0);
+  first.set(keys, version.length);
+  first.set(id, version.length + keys.length);
   let hash = sha512(first);
   const round = new Uint8Array(hash.length + keys.length);
   for (let i = 0; i < SAFETY_NUMBER_ITERATIONS; i++) {
@@ -169,7 +249,7 @@ function fingerprintDigits(side: IdentityKeys): string {
 
 /**
  * The safety number of two accounts: 60 digits, the same from either side; changes with either
- * account's X25519 or Ed25519 key.
+ * account's X25519, Ed25519 or (version 2) post-quantum keys.
  */
 export function safetyNumber(a: IdentityKeys, b: IdentityKeys): string {
   const sides = [fingerprintDigits(a), fingerprintDigits(b)].sort();

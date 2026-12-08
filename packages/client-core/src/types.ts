@@ -42,6 +42,9 @@ export interface UserPublicKeyResponse {
   email: string;
   public_key: string | null;
   signing_public_key?: string | null;
+  /** The account's X-Wing and ML-DSA-65 public keys (docs/decisions/0007); null until published. */
+  kem_public_key?: string | null;
+  pq_signing_public_key?: string | null;
 }
 
 export interface SigningKeyResponse {
@@ -60,6 +63,8 @@ export interface ProjectKeyRow {
   signed_by?: string | null;
   signer_public_key?: string | null;
   signer_signing_key?: string | null;
+  signer_kem_public_key?: string | null;
+  signer_pq_signing_key?: string | null;
 }
 
 /** Retired key ids stay readable but are no longer writable. */
@@ -79,13 +84,16 @@ export interface MissingProjectKey {
   project_id: string;
   user_id: string;
   public_key: string | null;
+  kem_public_key?: string | null;
+  pq_signing_public_key?: string | null;
   key_id: string;
 }
 
 /** Single-use proof of possession: a nonce sealed to the account's public key. */
 export interface RecoveryChallenge {
   token: string;
-  sealed: import("./crypto").SealedKey;
+  /** X-Wing when the account published a recovery X-Wing key (`recovery_key_version` 3). */
+  sealed: import("./crypto").SealedKey | import("./crypto").PqSealedKey;
 }
 
 export interface RecoveryKeysResponse {
@@ -98,7 +106,11 @@ export interface RecoveryKeysResponse {
   challenge?: RecoveryChallenge;
   /** Absent from a server predating root keys. Dummies when the account has none. */
   user_id?: string;
-  recovery_encrypted_root_key?: import("./crypto").RootKeyWrap & { epk?: string };
+  recovery_encrypted_root_key?: import("./crypto").RootKeyWrap & {
+    epk?: string;
+    kem?: string;
+    enc?: string;
+  };
   todo_app_key?: import("./crypto").RootKeyWrap;
 }
 
@@ -107,6 +119,7 @@ export interface ReplaceRecoveryKeyPayload {
   current_password?: string;
   reauth_token?: string;
   recovery_public_key: string;
+  recovery_kem_public_key?: string;
   recovery_encrypted_dek: { iv: string; ct: string };
   recovery_encrypted_private_key: { iv: string; ct: string };
   /** The root key under the new phrase; without it the server empties the recovery slot. */
@@ -126,6 +139,7 @@ export interface RootKeyResponse {
   encrypted_root_key: import("./crypto").RootKeyWrap | null;
   has_recovery_root_key: boolean;
   recovery_public_key: string | null;
+  recovery_kem_public_key?: string | null;
   app_keys: AppKeyRow[];
 }
 
@@ -135,9 +149,12 @@ export interface MigrateRootKeyPayload {
   current_password?: string;
   reauth_token?: string;
   encrypted_root_key: import("./crypto").RootKeyWrap;
-  recovery_encrypted_root_key?: import("./crypto").SealedRootKeyWrap;
-  /** The recovery public key the slot was sealed to. */
+  recovery_encrypted_root_key?:
+    import("./crypto").SealedRootKeyWrap | import("./crypto").PqSealedRootKeyWrap;
+  /** The recovery public key the slot was sealed to (X25519, older clients). */
   recovery_public_key?: string;
+  /** The recovery X-Wing key the slot was sealed to. */
+  recovery_kem_public_key?: string;
   app_keys: AppKeyRow[];
 }
 
@@ -147,6 +164,8 @@ export interface PutRecoveryRootKeyPayload {
   current_password?: string;
   reauth_token?: string;
   recovery_public_key: string;
+  /** The recovery X-Wing key a sealed slot was sealed to. */
+  recovery_kem_public_key?: string;
   recovery_encrypted_root_key: import("./crypto").RootKeyWrap;
 }
 
@@ -155,6 +174,7 @@ export interface RegisterRecoveryKeyPayload {
   current_password?: string;
   reauth_token?: string;
   recovery_public_key: string;
+  recovery_kem_public_key?: string;
 }
 
 /** The salt and keypair are immutable and not sent. */
@@ -173,6 +193,8 @@ export interface RecoverAccountPayload {
   recovery_encrypted_root_key?: import("./crypto").RootKeyWrap;
   /** A new root's app keys, when the old root had no recovery slot to come back from. */
   app_keys?: AppKeyRow[];
+  /** The phrase's X-Wing key, stored when the account has none yet. */
+  recovery_kem_public_key?: string;
 }
 
 export interface ChangePasswordPayload {
@@ -209,6 +231,9 @@ export interface AuthResponse {
   encrypted_private_key?: { iv: string; ct: string };
   signing_public_key?: string;
   encrypted_signing_key?: { iv: string; ct: string };
+  kem_public_key?: string | null;
+  pq_signing_public_key?: string | null;
+  recovery_kem_public_key?: string | null;
   is_e2ee?: boolean;
   /** Absent from a server predating per-account KDFs (version 1). */
   kdf_version?: number;
@@ -311,6 +336,8 @@ export interface MemberView {
   has_key: boolean;
   public_key?: string | null;
   signing_public_key?: string | null;
+  kem_public_key?: string | null;
+  pq_signing_public_key?: string | null;
 }
 
 export interface InviteView {

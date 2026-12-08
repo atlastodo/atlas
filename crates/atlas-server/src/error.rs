@@ -63,6 +63,9 @@ pub enum AppError {
     /// `PUT /auth/signing-key` naming a key other than the one already stored.
     #[error("a different signing key is already stored")]
     SigningKeyAlreadySet,
+    /// `PUT /auth/pq-identity` naming keys other than the ones already stored.
+    #[error("different post-quantum keys are already stored")]
+    PqIdentityAlreadySet,
     /// `POST /auth/root-key` for an account that already has a root key (another device migrated
     /// it first): the client fetches the stored one instead.
     #[error("the account already has a root key")]
@@ -136,6 +139,7 @@ impl AppError {
             AppError::Conflict(_)
             | AppError::RecoveryKeyAlreadySet
             | AppError::SigningKeyAlreadySet
+            | AppError::PqIdentityAlreadySet
             | AppError::RootKeyExists
             | AppError::KeyAlreadyStored(_)
             | AppError::RootKeyRequired
@@ -166,6 +170,7 @@ impl AppError {
             AppError::RefreshSuperseded => Some("refresh_superseded"),
             AppError::RecoveryKeyAlreadySet => Some("recovery_key_already_set"),
             AppError::SigningKeyAlreadySet => Some("signing_key_already_set"),
+            AppError::PqIdentityAlreadySet => Some("pq_identity_already_set"),
             AppError::RootKeyExists => Some("root_key_exists"),
             AppError::KeyAlreadyStored(_) => Some("key_already_stored"),
             AppError::RootKeyRequired => Some("root_key_required"),

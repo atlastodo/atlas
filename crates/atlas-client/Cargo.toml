@@ -22,6 +22,9 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = "3"
+# Post-quantum halves (docs/decisions/0007): X-Wing seals, ML-DSA-65 co-signatures.
+x-wing = "0.1.1"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 base64 = "0.23"
 hex = "0.4"
 rand = "0.10"

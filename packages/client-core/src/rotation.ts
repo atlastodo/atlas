@@ -9,6 +9,7 @@
 
 import { apiErrorCode, type ApiClient } from "./api";
 import { generatePek, projectKeyId, sealDelivery, wrapProjectKey, type Keyring } from "./crypto";
+import { deliveryPqSigningKey, memberSealKey } from "./pqIdentity";
 import {
   pinnedMemberKey,
   readKeyTrust,
@@ -66,13 +67,21 @@ export async function performKeyRotations(
           result.unpinned++;
           continue;
         }
+        // Post-quantum when the member published keys; never classical once they are pinned.
+        const target = memberSealKey(store, trust, member.user_id, member);
+        if (target === "changed") {
+          result.unpinned++;
+          continue;
+        }
         // Sealed to the pinned key, not the listed one: only that member can open it.
         const { sealed, signature } = sealDelivery(pek, {
           projectId,
           recipientId: member.user_id,
           recipientPublicKey: pinned,
+          recipientKemPublicKey: target.kemPublicKey,
           keyId,
           signingKey,
+          pqSigningKey: deliveryPqSigningKey(keyring),
         });
         try {
           await api.putMemberProjectKey(projectId, member.user_id, sealed, keyId, signature);

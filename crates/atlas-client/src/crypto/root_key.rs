@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     decrypt_aes_gcm, encrypt_aes_gcm_with_iv, from_hex32, hkdf32, json_aad, random_bytes,
-    x25519_public_key, CryptoError, CryptoResult, EncryptedPayload,
+    x25519_public_key, xwing_open, xwing_public_key, xwing_seal_with, CryptoError, CryptoResult,
+    EncryptedPayload,
 };
 
 pub const TODO_APP: &str = "todo";
@@ -19,6 +20,11 @@ pub struct RootKeyWrap {
     pub ct: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epk: Option<String>,
+    /// `"xwing"` with `enc`, the encapsulation (hex), for a root sealed to the recovery X-Wing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc: Option<String>,
 }
 
 impl RootKeyWrap {
@@ -78,6 +84,8 @@ fn wrap_with(key: &[u8], target: &[u8], aad: &[u8], iv: [u8; 12]) -> CryptoResul
         iv: p.iv,
         ct: p.ct,
         epk: None,
+        kem: None,
+        enc: None,
     })
 }
 
@@ -153,14 +161,96 @@ pub fn unseal_root_key(
     )
 }
 
-/// Open a recovery slot in either form: sealed when it has an `epk` that opens, else the phrase
-/// form (the server pads it with a stand-in `epk`).
+fn pq_sealed_aad(user_id: &str, recipient_hex: &str) -> Vec<u8> {
+    json_aad(&[
+        "atlas-root-key".into(),
+        1.into(),
+        user_id.to_lowercase().into(),
+        "recovery-sealed-xwing".into(),
+        recipient_hex.to_lowercase().into(),
+    ])
+}
+
+const PQ_ROOT_SEAL_INFO: &str = "atlas-root-seal-v2";
+
+/// Seal the root to the recovery X-Wing key (hex), with the given randomness (vectors) or fresh.
+pub fn seal_root_key_pq_with(
+    root: &[u8; 32],
+    recovery_kem_public_hex: &str,
+    user_id: &str,
+    randomness: [u8; 64],
+    iv: [u8; 12],
+) -> CryptoResult<RootKeyWrap> {
+    let (enc, p) = xwing_seal_with(
+        root,
+        recovery_kem_public_hex,
+        PQ_ROOT_SEAL_INFO,
+        &pq_sealed_aad(user_id, recovery_kem_public_hex),
+        randomness,
+        iv,
+    )?;
+    Ok(RootKeyWrap {
+        v: 1,
+        iv: p.iv,
+        ct: p.ct,
+        epk: None,
+        kem: Some("xwing".into()),
+        enc: Some(enc),
+    })
+}
+
+pub fn seal_root_key_pq(
+    root: &[u8; 32],
+    recovery_kem_public_hex: &str,
+    user_id: &str,
+) -> CryptoResult<RootKeyWrap> {
+    seal_root_key_pq_with(
+        root,
+        recovery_kem_public_hex,
+        user_id,
+        random_bytes(),
+        random_bytes(),
+    )
+}
+
+pub fn unseal_root_key_pq(
+    sealed: &RootKeyWrap,
+    recovery_kem_seed: &[u8; 32],
+    user_id: &str,
+) -> CryptoResult<[u8; 32]> {
+    let (Some("xwing"), Some(enc)) = (sealed.kem.as_deref(), sealed.enc.as_deref()) else {
+        return Err(CryptoError::new("not an X-Wing sealed root key"));
+    };
+    if sealed.v != 1 {
+        return Err(CryptoError::new("unknown root key wrap version"));
+    }
+    let recipient = xwing_public_key(recovery_kem_seed);
+    xwing_open(
+        enc,
+        &sealed.payload(),
+        recovery_kem_seed,
+        PQ_ROOT_SEAL_INFO,
+        &pq_sealed_aad(user_id, &recipient),
+    )?
+    .try_into()
+    .map_err(|_| CryptoError::new("root key must be 32 bytes"))
+}
+
+/// Open a recovery slot in any form: sealed with X-Wing (given the phrase's X-Wing seed) or X25519,
+/// else the phrase form. The server pads every slot with stand-in `epk`, `kem` and `enc`, so each
+/// form is tried in turn.
 pub fn open_recovery_slot(
     slot: &RootKeyWrap,
     wrap_key: &[u8; 32],
     secret_key: &[u8; 32],
+    kem_seed: Option<&[u8; 32]>,
     user_id: &str,
 ) -> CryptoResult<[u8; 32]> {
+    if let Some(seed) = kem_seed {
+        if let Ok(root) = unseal_root_key_pq(slot, seed, user_id) {
+            return Ok(root);
+        }
+    }
     if slot.epk.is_some() {
         if let Ok(root) = unseal_root_key(slot, secret_key, user_id) {
             return Ok(root);
@@ -168,6 +258,8 @@ pub fn open_recovery_slot(
     }
     let plain = RootKeyWrap {
         epk: None,
+        kem: None,
+        enc: None,
         ..slot.clone()
     };
     unwrap_root_key(&plain, wrap_key, user_id, "recovery")

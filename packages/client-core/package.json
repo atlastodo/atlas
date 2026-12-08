@@ -40,6 +40,7 @@
       "identity_vectors.json",
       "passkey_vectors.json",
       "password_kdf_vectors.json",
+      "pq_vectors.json",
       "recovery_challenge_vectors.json",
       "recovery_key_vectors.json",
       "root_key_vectors.json",
@@ -55,6 +56,7 @@
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "^0.7.1",
     "@scure/bip39": "^2.4.0"
   },
   "devDependencies": {

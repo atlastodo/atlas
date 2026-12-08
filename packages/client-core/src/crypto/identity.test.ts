@@ -1,3 +1,4 @@
+import type { SealedKey } from "./asym";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
@@ -96,7 +97,7 @@ describe("delivery signatures", () => {
       keyId: "00".repeat(16),
       signingKey: owner.secretKey,
     });
-    expect(unsealKey(sealed, member.secretKey)).toEqual(pek);
+    expect(unsealKey(sealed as SealedKey, member.secretKey)).toEqual(pek);
     expect(
       verifyDelivery(owner.publicKey, signature, {
         projectId: vectors.delivery.fields.projectId,

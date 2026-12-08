@@ -124,19 +124,13 @@ pub async fn put_signing_key(
             .await?
             .ok_or(AppError::NotFound)?;
     if !has_key {
-        if req.current_password.is_some() || req.reauth_token.is_some() {
-            super::handlers::verify_password_hash(
-                &state,
-                user.user_id,
-                req.current_password.as_deref(),
-                req.reauth_token.as_deref(),
-            )
-            .await?;
-        } else if !signed_in_recently(&state, &user).await? {
-            return Err(AppError::BadRequest(
-                "current_password or reauth_token is required".into(),
-            ));
-        }
+        require_install_proof(
+            &state,
+            &user,
+            req.current_password.as_deref(),
+            req.reauth_token.as_deref(),
+        )
+        .await?;
     }
     let stored: Option<String> = sqlx::query_scalar(
         "UPDATE users
@@ -157,6 +151,26 @@ pub async fn put_signing_key(
         return Err(AppError::SigningKeyAlreadySet);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The proof the first install of a permanent identity key needs: the credential
+/// (`current_password` or `reauth_token`), or a session that signed in at most [`FRESH_SIGN_IN`]
+/// ago.
+pub(super) async fn require_install_proof(
+    state: &AppState,
+    user: &AuthUser,
+    current_password: Option<&str>,
+    reauth_token: Option<&str>,
+) -> AppResult<()> {
+    if current_password.is_some() || reauth_token.is_some() {
+        super::handlers::verify_password_hash(state, user.user_id, current_password, reauth_token)
+            .await?;
+    } else if !signed_in_recently(state, user).await? {
+        return Err(AppError::BadRequest(
+            "current_password or reauth_token is required".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `user`'s session started with a credential sign-in at most [`FRESH_SIGN_IN`] ago, as its

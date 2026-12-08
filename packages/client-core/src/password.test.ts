@@ -209,6 +209,7 @@ describe("buildRecoveryRequest", () => {
       "kdf_params",
       "kdf_version",
       "new_auth_hash",
+      "recovery_kem_public_key",
     ]);
     expect(payload).toMatchObject(TEST_ARGON2ID_WIRE);
     expect(payload.email).toBe("a@b.dev");
@@ -292,7 +293,11 @@ describe("buildRecoveryKeyRegistration", () => {
       "the password",
     );
 
-    expect(Object.keys(body).sort()).toEqual(["current_password", "recovery_public_key"]);
+    expect(Object.keys(body).sort()).toEqual([
+      "current_password",
+      "recovery_kem_public_key",
+      "recovery_public_key",
+    ]);
     expect(body.current_password).toBe(
       (await deriveAuthAndMekAsync("the password", acct.salt, TEST_ARGON2ID)).authHash,
     );
@@ -356,6 +361,7 @@ describe("buildRecoveryPhraseReplacement", () => {
       "current_password",
       "recovery_encrypted_dek",
       "recovery_encrypted_private_key",
+      "recovery_kem_public_key",
       "recovery_public_key",
     ]);
     expect(payload.current_password).toBe(

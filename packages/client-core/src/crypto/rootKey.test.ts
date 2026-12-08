@@ -14,9 +14,11 @@ import {
   wrapRootKey,
   type RootKeyWrap,
   type SealedRootKeyWrap,
+  sealRootKeyPq,
 } from "./rootKey";
 import { bytesToHex, hexToBytes, randomBytes } from "./utils";
 import { generateUserKeypair } from "./asym";
+import { XWING_CIPHERTEXT_BYTES, xwingPublicKey } from "./pq";
 
 /** Pins the root key formats: a Rust client core must open what this one wrote, and back. */
 interface Vector {
@@ -104,6 +106,20 @@ describe("root key vectors", () => {
       const padded = { ...v.recovery_slot, epk: bytesToHex(randomBytes(32)) };
       expect(bytesToHex(openRecoverySlot(padded, keys, v.user_id))).toBe(v.root_key);
       expect(bytesToHex(openRecoverySlot(v.recovery_slot, keys, v.user_id))).toBe(v.root_key);
+      // With the phrase's X-Wing seed too: the server pads every slot with stand-in kem/enc.
+      const kemSeed = randomBytes(32);
+      const standIn = { kem: "xwing", enc: bytesToHex(randomBytes(XWING_CIPHERTEXT_BYTES)) };
+      const withKem = { ...keys, kemSeed };
+      for (const slot of [
+        { ...v.sealed_recovery_slot, ...standIn },
+        { ...padded, ...standIn },
+        { ...v.recovery_slot, ...standIn },
+      ]) {
+        expect(bytesToHex(openRecoverySlot(slot, withKem, v.user_id))).toBe(v.root_key);
+      }
+      const pq = sealRootKeyPq(hexToBytes(v.root_key), xwingPublicKey(kemSeed), v.user_id);
+      const pqPadded = { ...pq, epk: bytesToHex(randomBytes(32)) };
+      expect(bytesToHex(openRecoverySlot(pqPadded, withKem, v.user_id))).toBe(v.root_key);
     });
   }
 });

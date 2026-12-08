@@ -104,16 +104,32 @@ pub fn validate_wrap(field: &str, value: &Value) -> AppResult<()> {
     Ok(())
 }
 
-/// A recovery slot: a wrapped key, plus `epk` (32 bytes of lowercase hex) in the sealed form.
+/// A recovery slot: a wrapped key, plus `epk` (32 bytes of lowercase hex) in the X25519-sealed
+/// form, or `kem: "xwing"` and `enc` (an X-Wing ciphertext, 1120 bytes of lowercase hex) in the
+/// post-quantum form ([`super::pq`]); not both.
 pub fn validate_recovery_slot(value: &Value) -> AppResult<()> {
     validate_wrap("recovery_encrypted_root_key", value)?;
-    match value.get("epk") {
-        None => Ok(()),
-        Some(Value::String(epk)) if super::identity::is_hex_key(epk) => Ok(()),
-        Some(_) => Err(AppError::BadRequest(
-            "recovery_encrypted_root_key.epk must be 32 bytes of lowercase hex".into(),
+    match (value.get("epk"), value.get("kem"), value.get("enc")) {
+        (None, None, None) => Ok(()),
+        (Some(Value::String(epk)), None, None) if super::identity::is_hex_key(epk) => Ok(()),
+        (None, Some(Value::String(kem)), Some(Value::String(enc)))
+            if kem == "xwing" && is_xwing_ciphertext(enc) =>
+        {
+            Ok(())
+        }
+        _ => Err(AppError::BadRequest(
+            "recovery_encrypted_root_key is sealed with either epk (32 bytes) or kem \"xwing\" and enc (1120 bytes), in lowercase hex".into(),
         )),
     }
+}
+
+fn is_xwing_ciphertext(enc: &str) -> bool {
+    enc.len() == 2 * 1120 && enc.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a recovery slot is sealed with X-Wing (and so needs `recovery_kem_public_key`).
+fn is_pq_slot(value: &Value) -> bool {
+    value.get("kem").is_some()
 }
 
 /// Validate a set of app keys; `todo` must be among them (it is the key every account has).
@@ -218,6 +234,8 @@ pub struct RootKeyResponse {
     pub encrypted_root_key: Option<Value>,
     pub has_recovery_root_key: bool,
     pub recovery_public_key: Option<String>,
+    /// The phrase's X-Wing key: a phrase-less recovery slot is sealed to it.
+    pub recovery_kem_public_key: Option<String>,
     pub app_keys: Vec<AppKeyView>,
 }
 
@@ -227,14 +245,16 @@ pub async fn get(
     State(state): State<AppState>,
     InteractiveAuthUser(user): InteractiveAuthUser,
 ) -> AppResult<Json<RootKeyResponse>> {
-    let (has_root_key, encrypted_root_key, has_recovery_root_key, recovery_public_key): (
+    #[allow(clippy::type_complexity)]
+    let (has_root_key, encrypted_root_key, has_recovery_root_key, recovery_public_key, recovery_kem_public_key): (
         bool,
         Option<Value>,
         bool,
         Option<String>,
+        Option<String>,
     ) = sqlx::query_as(
         "SELECT root_key_created_at IS NOT NULL, encrypted_root_key,
-                recovery_encrypted_root_key IS NOT NULL, recovery_public_key
+                recovery_encrypted_root_key IS NOT NULL, recovery_public_key, recovery_kem_public_key
            FROM users WHERE id = $1",
     )
     .bind(user.user_id)
@@ -247,6 +267,7 @@ pub async fn get(
         encrypted_root_key,
         has_recovery_root_key,
         recovery_public_key,
+        recovery_kem_public_key,
         app_keys,
     }))
 }
@@ -267,6 +288,10 @@ pub struct MigrateRequest {
     /// still the account's (a phrase replaced meanwhile would make the slot dead).
     #[serde(default)]
     pub recovery_public_key: Option<String>,
+    /// For an X-Wing-sealed slot: the recovery X-Wing key it was sealed to, which must likewise
+    /// still be the account's.
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
     pub app_keys: Vec<AppKeyInput>,
 }
 
@@ -299,6 +324,10 @@ pub async fn migrate(
             "recovery_public_key names the key the recovery slot was made for".into(),
         ));
     }
+    let sealed_to_kem = pq_sealed_to(
+        req.recovery_encrypted_root_key.as_ref(),
+        req.recovery_kem_public_key.as_deref(),
+    )?;
 
     let mut tx = state.pool.begin().await?;
     let root_exists: Option<bool> = sqlx::query_scalar(
@@ -317,7 +346,8 @@ pub async fn migrate(
             SET root_key_created_at = now(),
                 encrypted_root_key = $2,
                 recovery_encrypted_root_key = CASE
-                    WHEN $3::jsonb IS NOT NULL AND recovery_public_key = $4 THEN $3::jsonb
+                    WHEN $3::jsonb IS NOT NULL AND recovery_public_key = $4
+                         AND ($6::text IS NULL OR recovery_kem_public_key = $6) THEN $3::jsonb
                     ELSE NULL END,
                 updated_at = now()
           WHERE id = $1 AND root_key_created_at IS NULL AND password_hash IS NOT DISTINCT FROM $5",
@@ -327,6 +357,7 @@ pub async fn migrate(
     .bind(&req.recovery_encrypted_root_key)
     .bind(&sealed_to)
     .bind(&password_hash)
+    .bind(&sealed_to_kem)
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
@@ -345,7 +376,21 @@ pub struct PutRecoverySlotRequest {
     #[serde(default)]
     pub reauth_token: Option<String>,
     pub recovery_public_key: String,
+    /// For an X-Wing-sealed slot, the recovery X-Wing key it was sealed to.
+    #[serde(default)]
+    pub recovery_kem_public_key: Option<String>,
     pub recovery_encrypted_root_key: Value,
+}
+
+/// The recovery X-Wing key an X-Wing-sealed slot names; required for that form.
+fn pq_sealed_to(slot: Option<&Value>, kem: Option<&str>) -> AppResult<Option<String>> {
+    let kem = super::pq::normalize(kem);
+    if slot.is_some_and(is_pq_slot) && kem.is_none() {
+        return Err(AppError::BadRequest(
+            "recovery_kem_public_key names the key an X-Wing recovery slot was sealed to".into(),
+        ));
+    }
+    Ok(kem)
 }
 
 /// `PUT /auth/root-key/recovery`: fill an empty recovery slot for an account that has a root key,
@@ -366,15 +411,21 @@ pub async fn put_recovery_slot(
     )
     .await?;
     let key = req.recovery_public_key.trim().to_ascii_lowercase();
+    let kem = pq_sealed_to(
+        Some(&req.recovery_encrypted_root_key),
+        req.recovery_kem_public_key.as_deref(),
+    )?;
     #[derive(sqlx::FromRow)]
     struct Row {
         has_root: bool,
         has_slot: bool,
         recovery_public_key: Option<String>,
+        recovery_kem_public_key: Option<String>,
     }
     let row: Row = sqlx::query_as(
         "SELECT root_key_created_at IS NOT NULL AS has_root,
-                recovery_encrypted_root_key IS NOT NULL AS has_slot, recovery_public_key
+                recovery_encrypted_root_key IS NOT NULL AS has_slot, recovery_public_key,
+                recovery_kem_public_key
            FROM users WHERE id = $1",
     )
     .bind(user.user_id)
@@ -386,7 +437,9 @@ pub async fn put_recovery_slot(
     if row.has_slot {
         return Err(AppError::KeyAlreadyStored("the recovery root key"));
     }
-    if row.recovery_public_key.as_deref() != Some(key.as_str()) {
+    if row.recovery_public_key.as_deref() != Some(key.as_str())
+        || (kem.is_some() && row.recovery_kem_public_key != kem)
+    {
         return Err(AppError::BadRequest(
             "recovery_public_key is not the account's recovery key".into(),
         ));
@@ -394,12 +447,14 @@ pub async fn put_recovery_slot(
     let updated = sqlx::query(
         "UPDATE users SET recovery_encrypted_root_key = $2, updated_at = now()
           WHERE id = $1 AND recovery_encrypted_root_key IS NULL AND root_key_created_at IS NOT NULL
-            AND recovery_public_key = $3 AND password_hash IS NOT DISTINCT FROM $4",
+            AND recovery_public_key = $3 AND password_hash IS NOT DISTINCT FROM $4
+            AND ($5::text IS NULL OR recovery_kem_public_key = $5)",
     )
     .bind(user.user_id)
     .bind(&req.recovery_encrypted_root_key)
     .bind(&key)
     .bind(&password_hash)
+    .bind(&kem)
     .execute(&state.pool)
     .await?;
     if updated.rows_affected() == 0 {

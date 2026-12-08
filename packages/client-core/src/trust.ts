@@ -9,6 +9,7 @@
  * overwrite each other. The sync decoder accepts only current-format values for this entity.
  */
 
+import { isMlDsa65PublicKey, isXwingPublicKey, pqFingerprint } from "./crypto/pq";
 import type { Keyring } from "./crypto";
 import type { LocalStore } from "./store";
 
@@ -27,6 +28,8 @@ export interface KeyTrust {
   pins: ReadonlyMap<string, string>;
   firstKeyMembers: ReadonlyMap<string, ReadonlySet<string>>;
   identities: ReadonlyMap<string, PinnedIdentity>;
+  /** Post-quantum identities pinned on first sight, as `pqFingerprint`s (`pq:<userId>`). */
+  pqIdentities: ReadonlyMap<string, string>;
   verified: ReadonlyMap<string, string>;
   retired: ReadonlySet<string>;
 }
@@ -39,6 +42,7 @@ export const EMPTY_KEY_TRUST: KeyTrust = {
   pins: new Map(),
   firstKeyMembers: new Map(),
   identities: new Map(),
+  pqIdentities: new Map(),
   verified: new Map(),
   retired: new Set(),
 };
@@ -63,6 +67,7 @@ export function readKeyTrust(store: TrustStore): KeyTrust {
   const pins = new Map<string, string>();
   const firstKeyMembers = new Map<string, ReadonlySet<string>>();
   const identities = new Map<string, PinnedIdentity>();
+  const pqIdentities = new Map<string, string>();
   const verified = new Map<string, string>();
   const retired = new Set<string>();
   for (const [field, value] of Object.entries(fields)) {
@@ -78,6 +83,8 @@ export function readKeyTrust(store: TrustStore): KeyTrust {
     } else if (field.startsWith("identity:") && typeof value === "string") {
       const identity = parseIdentity(value);
       if (identity) identities.set(field.slice("identity:".length), identity);
+    } else if (field.startsWith("pq:") && typeof value === "string" && HEX64.test(value)) {
+      pqIdentities.set(field.slice("pq:".length), value);
     } else if (field.startsWith("verified:") && typeof value === "string") {
       verified.set(field.slice("verified:".length), value);
     } else if (field.startsWith("retired:") && value === true) {
@@ -92,6 +99,7 @@ export function readKeyTrust(store: TrustStore): KeyTrust {
     pins,
     firstKeyMembers,
     identities,
+    pqIdentities,
     verified,
     retired,
   };
@@ -235,9 +243,50 @@ function formatIdentity(identity: PinnedIdentity): string {
   return `${identity.publicKey}:${identity.signingKey ?? ""}`;
 }
 
+export type PqIdentityStatus = "trusted" | "changed" | "none";
+
+export interface PqIdentityObservation {
+  status: PqIdentityStatus;
+  /** The pinned keys, when `trusted`. */
+  kemPublicKey: string | null;
+  pqSigningKey: string | null;
+  fingerprint: string | null;
+}
+
+/**
+ * Compare the post-quantum keys published for `userId` with the pin (`pq:<userId>`), pinning on
+ * first sight. Once pinned, keys that differ or are missing are `changed`: a server cannot swap or
+ * strip them to force a classical seal. `none` is an account that never published any.
+ */
+export function observePqIdentity(
+  store: TrustWriter | null,
+  trust: KeyTrust,
+  userId: string,
+  published: { kemPublicKey?: string | null; pqSigningKey?: string | null },
+): PqIdentityObservation {
+  const kem = published.kemPublicKey?.toLowerCase() ?? null;
+  const sig = published.pqSigningKey?.toLowerCase() ?? null;
+  const fingerprint =
+    isXwingPublicKey(kem) && isMlDsa65PublicKey(sig) ? pqFingerprint(kem, sig) : null;
+  const stored = store?.get("preference", KEY_TRUST_ID)?.[`pq:${userId}`];
+  const pinned = store
+    ? typeof stored === "string" && HEX64.test(stored)
+      ? stored
+      : null
+    : (trust.pqIdentities.get(userId) ?? null);
+  const none = { kemPublicKey: null, pqSigningKey: null };
+  if (!pinned) {
+    if (!fingerprint) return { status: "none", ...none, fingerprint: null };
+    if (store) write(store, `pq:${userId}`, fingerprint);
+    return { status: "trusted", kemPublicKey: kem, pqSigningKey: sig, fingerprint };
+  }
+  if (fingerprint !== pinned) return { status: "changed", ...none, fingerprint: pinned };
+  return { status: "trusted", kemPublicKey: kem, pqSigningKey: sig, fingerprint };
+}
+
 /** Forget `userId`'s identity pin and verification, so a new invite pins afresh. */
 export function forgetIdentity(store: TrustWriter, userId: string): void {
-  for (const field of [`identity:${userId}`, `verified:${userId}`]) {
+  for (const field of [`identity:${userId}`, `pq:${userId}`, `verified:${userId}`]) {
     if (store.get("preference", KEY_TRUST_ID)?.[field] != null) {
       store.set("preference", KEY_TRUST_ID, field, null);
     }

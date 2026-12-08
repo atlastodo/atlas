@@ -3,7 +3,10 @@
 
 use sha2::{Digest, Sha256, Sha512};
 
-use super::{from_hex, hkdf32, x25519_public_key, CryptoError, CryptoResult};
+use super::{
+    derive_recovery_kem_seed, from_hex, hkdf32, x25519_public_key, xwing_public_key, CryptoError,
+    CryptoResult,
+};
 
 const WORDLIST: &str = include_str!("bip39_english.txt");
 
@@ -64,6 +67,9 @@ pub struct RecoveryKeys {
     /// The secret of the X25519 recovery keypair (`atlas-recovery-auth-v1`).
     pub auth_secret_key: [u8; 32],
     pub auth_public_key: String,
+    /// The phrase's X-Wing seed (`atlas-recovery-kem-v1`) and its public key.
+    pub kem_seed: [u8; 32],
+    pub kem_public_key: String,
 }
 
 pub fn derive_recovery_keys(phrase: &str, salt_hex: &str) -> CryptoResult<RecoveryKeys> {
@@ -71,8 +77,11 @@ pub fn derive_recovery_keys(phrase: &str, salt_hex: &str) -> CryptoResult<Recove
     let salt = from_hex(salt_hex)?;
     let wrap_key = hkdf32(&seed, Some(&salt), "atlas-recovery-v1");
     let auth_secret_key = hkdf32(&seed, Some(&salt), "atlas-recovery-auth-v1");
+    let kem_seed = derive_recovery_kem_seed(&seed, &salt);
     Ok(RecoveryKeys {
         wrap_key,
+        kem_public_key: xwing_public_key(&kem_seed),
+        kem_seed,
         auth_public_key: x25519_public_key(&auth_secret_key),
         auth_secret_key,
     })

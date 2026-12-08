@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { signingPublicKey } from "./identity";
+import { derivePqIdentity, type PqIdentity } from "./pq";
 import { bytesToHex, utf8ToBytes } from "./utils";
 
 export const DEK_KEY_ID = "dek";
@@ -45,6 +46,8 @@ export class Keyring {
   private userPublicKey: string | null = null;
   private signingKey: Uint8Array | null = null;
   private signingPublic: string | null = null;
+  private pq: PqIdentity | null = null;
+  private pqPublished = false;
   private readonly peks = new Map<string, Map<string, Uint8Array>>();
   private readonly canonical = new Map<string, string>();
   private readonly retired = new Map<string, Set<string>>();
@@ -71,6 +74,22 @@ export class Keyring {
   setDek(dek: Uint8Array): void {
     if (dek.byteLength !== 32) throw new Error("DEK must be 32 bytes");
     this.dek = new Uint8Array(dek);
+    this.pq = null;
+  }
+
+  /** Whether the server publishes this account's post-quantum keys (`ensurePqIdentity`). */
+  setPqPublished(published: boolean): void {
+    this.pqPublished = published;
+  }
+
+  isPqPublished(): boolean {
+    return this.pqPublished;
+  }
+
+  /** The account's post-quantum identity (X-Wing, ML-DSA-65), derived from the DEK on first use. */
+  getPqIdentity(): PqIdentity {
+    this.pq ??= derivePqIdentity(this.getDek());
+    return this.pq;
   }
 
   getDek(): Uint8Array {
@@ -230,6 +249,10 @@ export class Keyring {
       this.userPrivateKey = null;
     }
     this.userPublicKey = null;
+    this.pq?.signingSecretKey.fill(0);
+    this.pq?.kemSeed.fill(0);
+    this.pq = null;
+    this.pqPublished = false;
     if (this.signingKey) {
       this.signingKey.fill(0);
       this.signingKey = null;

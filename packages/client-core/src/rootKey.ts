@@ -20,7 +20,7 @@ import {
   generateUserKeypair,
   getPublicKey,
   randomBytes,
-  sealRootKey,
+  sealRootKeyPq,
   unwrapAppKey,
   unwrapAppPrivateKey,
   unwrapKey,
@@ -40,6 +40,8 @@ export interface RootKeyState {
   appKeys?: AppKeyRow[];
   hasRecoveryRootKey?: boolean;
   recoveryPublicKey?: string;
+  /** The phrase's X-Wing key; a phrase-less recovery slot is sealed only to it. */
+  recoveryKemPublicKey?: string;
 }
 
 export interface AccountKeys {
@@ -153,6 +155,8 @@ export function buildRootKeyMigration(input: {
   dek: Uint8Array;
   privateKey: Uint8Array;
   recoveryPublicKey?: string;
+  /** The recovery X-Wing key; without it the slot stays empty (never sealed classically). */
+  recoveryKemPublicKey?: string;
 }): { rootKey: Uint8Array; payload: MigrateRootKeyPayload } {
   const rootKey = generateRootKey();
   const payload: MigrateRootKeyPayload = {
@@ -160,13 +164,16 @@ export function buildRootKeyMigration(input: {
     encrypted_root_key: wrapRootKey(rootKey, input.mek, input.userId, "password"),
     app_keys: [todoAppKeyRow(rootKey, input.userId, input)],
   };
-  if (input.recoveryPublicKey) {
-    payload.recovery_encrypted_root_key = sealRootKey(
+  // Sealed only with X-Wing: an X25519 seal of the root could be opened once X25519 falls
+  // (docs/decisions/0007). Without the post-quantum recovery key the slot waits for the phrase.
+  if (input.recoveryPublicKey && input.recoveryKemPublicKey) {
+    payload.recovery_encrypted_root_key = sealRootKeyPq(
       rootKey,
-      input.recoveryPublicKey,
+      input.recoveryKemPublicKey,
       input.userId,
     );
     payload.recovery_public_key = input.recoveryPublicKey;
+    payload.recovery_kem_public_key = input.recoveryKemPublicKey;
   }
   return { rootKey, payload };
 }
@@ -194,6 +201,7 @@ export async function ensureRootKey(
     const { rootKey, payload } = buildRootKeyMigration({
       ...input,
       recoveryPublicKey: state.recoveryPublicKey,
+      recoveryKemPublicKey: state.recoveryKemPublicKey,
     });
     try {
       await api.migrateRootKey(payload);
@@ -211,6 +219,7 @@ export async function ensureRootKey(
           appKeys: stored.app_keys,
           hasRecoveryRootKey: stored.has_recovery_root_key,
           recoveryPublicKey: stored.recovery_public_key ?? undefined,
+          recoveryKemPublicKey: stored.recovery_kem_public_key ?? undefined,
         },
       };
     }
@@ -222,6 +231,7 @@ export async function ensureRootKey(
         appKeys: payload.app_keys,
         hasRecoveryRootKey: payload.recovery_encrypted_root_key !== undefined,
         recoveryPublicKey: state.recoveryPublicKey,
+        recoveryKemPublicKey: state.recoveryKemPublicKey,
       },
     };
   }
@@ -229,15 +239,17 @@ export async function ensureRootKey(
     state.hasRootKey === true &&
     input.rootKey &&
     state.hasRecoveryRootKey === false &&
-    state.recoveryPublicKey
+    state.recoveryPublicKey &&
+    state.recoveryKemPublicKey
   ) {
     try {
       await api.putRecoveryRootKey({
         current_password: input.authHash,
         recovery_public_key: state.recoveryPublicKey,
-        recovery_encrypted_root_key: sealRootKey(
+        recovery_kem_public_key: state.recoveryKemPublicKey,
+        recovery_encrypted_root_key: sealRootKeyPq(
           input.rootKey,
-          state.recoveryPublicKey,
+          state.recoveryKemPublicKey,
           input.userId,
         ),
       });

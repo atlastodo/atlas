@@ -2008,9 +2008,26 @@ async fn recovery_keys_does_not_leak_account_existence_or_e2ee_status() {
         "{real:?}"
     );
     assert_eq!(real["recovery_key_version"], 2);
-    assert_eq!(shape(&unknown), shape(&real), "{unknown:?} vs {real:?}");
-    assert_eq!(shape(&legacy), shape(&real));
-    assert_eq!(shape(&keyless), shape(&real));
+    // An account with a post-quantum recovery key answers version 3, sealed with X-Wing.
+    let pq_account = E2eeAccount::new();
+    pq_account.signup(&router).await;
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../test-vectors/pq_vectors.json")).unwrap();
+    sqlx::query("UPDATE users SET recovery_kem_public_key = $2 WHERE email = $1")
+        .bind(&pq_account.email)
+        .bind(vectors["recovery"]["kem_public_key"].as_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let real_pq = recovery_keys(&router, &pq_account.email).await;
+    assert_eq!(real_pq["recovery_key_version"], 3);
+    assert_eq!(real_pq["challenge"]["sealed"]["kem"], "xwing");
+    // Every stand-in looks like one of the two (each form occurs across addresses, see
+    // `recovery::tests`), so neither form tells whether an address has an account.
+    let real_shapes = [shape(&real), shape(&real_pq)];
+    for other in [&unknown, &legacy, &keyless] {
+        assert!(real_shapes.contains(&shape(other)), "{other:?}");
+    }
 
     // The dummy is as stable as real stored data (only the challenge is fresh per request), and
     // its salt is the one `/auth/salt` reports for the same address.
@@ -3092,8 +3109,9 @@ async fn a_todo_token_holder_cannot_recover_an_account_without_a_recovery_key() 
     .unwrap();
 
     let keys = recovery_keys(&router, &account.email).await;
-    assert_eq!(
-        keys["recovery_key_version"], 2,
+    // A stand-in, version 2 or 3 by the address (see `recovery::dummy_recipient`).
+    assert!(
+        [2, 3].contains(&keys["recovery_key_version"].as_u64().unwrap()),
         "answers like an unrecoverable account"
     );
     // The earlier challenge, answered with the device key, is refused.

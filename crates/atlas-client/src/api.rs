@@ -173,6 +173,11 @@ pub struct ProjectKeyRow {
     pub signer_public_key: Option<String>,
     #[serde(default)]
     pub signer_signing_key: Option<String>,
+    /// The signer's post-quantum keys, when published (docs/decisions/0007).
+    #[serde(default)]
+    pub signer_kem_public_key: Option<String>,
+    #[serde(default)]
+    pub signer_pq_signing_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
