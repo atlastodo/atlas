@@ -26,6 +26,10 @@
         "typescript": "^7.0.2",
       },
     },
+    "packages/core-native": {
+      "name": "@atlastodo/core-native",
+      "version": "0.1.22",
+    },
     "packages/core-wasm": {
       "name": "@atlastodo/core-wasm",
       "version": "0.1.22",
@@ -46,6 +50,8 @@
   },
   "packages": {
     "@atlastodo/client-core": ["@atlastodo/client-core@workspace:packages/client-core"],
+
+    "@atlastodo/core-native": ["@atlastodo/core-native@workspace:packages/core-native"],
 
     "@atlastodo/core-wasm": ["@atlastodo/core-wasm@workspace:packages/core-wasm"],
 
