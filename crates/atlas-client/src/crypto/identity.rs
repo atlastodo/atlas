@@ -168,6 +168,44 @@ pub fn sign_delivery_hybrid_deterministic(
     Ok(hex::encode(out))
 }
 
+/// A hybrid signature (hex), hedged: how a sender signs a delivery once its post-quantum keys
+/// are published.
+pub fn sign_delivery_hybrid(
+    secret: &[u8; 32],
+    pq: &PqIdentity,
+    f: &DeliveryFields<'_>,
+) -> CryptoResult<String> {
+    let message = delivery_message_v(f, 2)?;
+    let mut out = SigningKey::from_bytes(secret)
+        .sign(&message)
+        .to_bytes()
+        .to_vec();
+    out.extend(pq.sign(&message));
+    Ok(hex::encode(out))
+}
+
+/// A fresh Ed25519 secret and its public key (hex).
+pub fn generate_signing_keypair() -> ([u8; 32], String) {
+    let secret: [u8; 32] = super::random_bytes();
+    let public = signing_public_key(&secret);
+    (secret, public)
+}
+
+/// Whether `signature` (hex) is `public_key`'s (hex) Ed25519 signature over `message`.
+pub fn ed25519_verify(public_key: &str, signature: &str, message: &[u8]) -> bool {
+    let check = || -> Option<bool> {
+        let key = VerifyingKey::from_bytes(&from_hex32(public_key).ok()?).ok()?;
+        let sig: [u8; 64] = from_hex(signature).ok()?.try_into().ok()?;
+        Some(key.verify(message, &Signature::from_bytes(&sig)).is_ok())
+    };
+    check().unwrap_or(false)
+}
+
+/// Ed25519 over `message` (hex signature).
+pub fn ed25519_sign(secret: &[u8; 32], message: &[u8]) -> String {
+    hex::encode(SigningKey::from_bytes(secret).sign(message).to_bytes())
+}
+
 /// Whether `signature` (hex) is `public_key`'s (hex) over the delivery. Never panics.
 pub fn verify_delivery(public_key: &str, signature: &str, f: &DeliveryFields<'_>) -> bool {
     let check = || -> Option<bool> {

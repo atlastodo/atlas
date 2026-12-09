@@ -12,40 +12,34 @@ records why the main choices were made.
 ## Components
 
 The apps (`apps/mobile`, `apps/electron`) live in their own repository,
-[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), on the core packages of this one;
+[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), on the client core of this one;
 every `apps/` path on this page is in that repository. Core pins nothing of the apps: the todo
 app pins a core release, and its image (`ghcr.io/atlastodo/atlas-todo`) is this server image plus
 its web build.
 
-| Path                   | Language              | Role                                                                                                                                                                         |
-| ---------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/atlas-core`    | Rust                  | The hybrid logical clock, the op log types and the bundled app manifest registry. No I/O.                                                                                    |
-| `manifests/`           | JSON                  | One manifest per app of the suite (`todo.json`): its entity kinds, their wire kinds and their public and plaintext fields. Compiled into the server, bundled by the clients. |
-| `crates/atlas-server`  | Rust (Axum, sqlx)     | HTTP and WebSocket API over PostgreSQL: accounts, sync, sharing, key distribution, attachments, admin. Also serves the web app.                                              |
-| `migrations/`          | SQL                   | The schema. Applied by the server at startup.                                                                                                                                |
-| `packages/client-core` | TypeScript            | Local store, persistence, sync client, realtime, end-to-end encryption, API client, app definitions and the scope engine.                                                    |
-| `apps/mobile`          | React Native + Expo   | The only UI. Runs natively on Android and iOS and in the browser through react-native-web.                                                                                   |
-| `apps/electron`        | TypeScript (Electron) | Desktop shell that loads the web export from an `app://` origin.                                                                                                             |
-| `crates/atlas-client`  | Rust                  | The same engine for integrations: API-token sessions, end-to-end encryption, sync, app definitions. At parity by `test-vectors/`; the apps' CLIs build on it.                |
-| `test-vectors/`        | JSON                  | Shared fixtures (crypto, conflicts, field policy, scope rules, API tokens), read by both the Rust and the TypeScript tests.                                                  |
+| Path                  | Language          | Role                                                                                                                                                                         |
+| --------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/atlas-core`   | Rust              | The hybrid logical clock, the op log types and the bundled app manifest registry. No I/O.                                                                                    |
+| `manifests/`          | JSON              | One manifest per app of the suite (`todo.json`): its entity kinds, their wire kinds and their public and plaintext fields. Compiled into the server, bundled by the clients. |
+| `crates/atlas-server` | Rust (Axum, sqlx) | HTTP and WebSocket API over PostgreSQL: accounts, sync, sharing, key distribution, attachments, admin. Also serves the web app.                                              |
+| `migrations/`         | SQL               | The schema. Applied by the server at startup.                                                                                                                                |
+| `crates/atlas-client` | Rust              | The client core: end-to-end encryption, the wire codec, conflict resolution, app definitions and the scope engine, API-token sessions and sync. The apps' CLIs build on it.  |
+| `crates/atlas-bridge` | Rust              | The client core as one JSON `call(method, args)`, exported as a C ABI and through wasm-bindgen: what the apps load, shipped as release archives per platform.               |
+| `dart/`               | Dart              | `atlas_core` (the bridge through dart:ffi or, on the web, its WebAssembly build), `atlas_client` (API client, accounts, passkeys, sharing, the sync engine), `atlas_sdk`.    |
+| `test-vectors/`       | JSON              | Shared fixtures (crypto, conflicts, field policy, scope rules, API tokens), read by both the Rust and the Dart tests.                                                       |
 
 ## How the clients share code
 
-There is one UI codebase. `apps/mobile` uses Expo Router. Where a platform needs its own
-implementation, a `.web.ts` file sits next to the native one and Metro picks the right file at
-build time. Session storage and notifications work this way.
+There is one UI codebase, the todo app's Flutter app. It runs on Android, the web (served by the
+server at `/`, calling the API at `/api` on the same origin) and Linux desktop. Its sync and
+encryption go through `dart/atlas_client`, which runs every cryptographic and protocol rule in the
+Rust core (`crates/atlas-bridge` over `crates/atlas-client`): through dart:ffi on Android and
+desktop, and through the WebAssembly build in the browser. The app's own domain logic and local
+store live in its repository.
 
-- Android and iOS run the React Native build. The local store persists to SQLite
-  (`expo-sqlite`).
-- Web is the same code exported with react-native-web. The server serves the export at `/` and
-  the app calls the API at `/api` on the same origin. The local store persists to IndexedDB.
-- Desktop is Electron around the web export. It adds a tray icon, deep links
-  (`atlastodo://`), single-instance handling and a hardened protocol handler. See
-  [apps/electron/README.md](https://github.com/atlastodo/atlas-todo/blob/main/apps/electron/README.md)
-  in the app repository.
-
-All of them use `packages/client-core` for data, sync and encryption, and the app's own
-`@atlastodo/todo-core` (in its repository) for domain logic. Neither depends on React.
+Up to 0.1.x the clients were a React Native + Expo app with an Electron shell on the TypeScript
+client core (`@atlastodo/client-core`), which Atlas Journal and Atlas Vault still use at 0.1.x. Some
+sections below name a TypeScript file of that core where the Rust or Dart one has the same role.
 
 ## Data model
 
@@ -73,7 +67,7 @@ scope whose key encrypted the op, and an opaque per-entity tag for the field:
 ```
 
 The real kind and field travel inside the value (see [Field values](#field-values)). Codecs:
-`packages/client-core/src/wire.ts` and `crates/atlas-client/src/wire.rs`; the server's types are
+`crates/atlas-client/src/wire.rs` and `dart/atlas_client/lib/wire.dart`; the server's types are
 `WireKind` and `WireOperation` in `atlas-core`.
 
 ## Apps and manifests
@@ -84,8 +78,8 @@ later) on one generic server and one account. Each app has a first-party manifes
 wire kind it travels as, the `public_fields` that keep their names on the wire, the
 `plaintext_fields` whose values stay readable, and the `legacy_plaintext_fields` that rows written
 before protocol 7 carry. The manifests are part of the release: `atlas-core` compiles
-them in (`manifest.rs`, the `Registry`), and `packages/client-core` bundles the same files
-(`fieldPolicy.ts`), so server and clients read one table. Operators never load a manifest from
+them in (`manifest.rs`, the `Registry`), and `dart/atlas_client` bundles the same files
+(`policy.dart`), so server and clients read one table. Operators never load a manifest from
 disk. Bump a manifest's `version` whenever its kinds or their fields change.
 
 Todo's kinds keep their original bare names (`task`, `project`, …); every later app must
@@ -114,7 +108,7 @@ live in the apps' repositories, as todo's do: atlastodo/atlas-journal (`atlas-jo
 Both are personal, so they register no app definition beyond their manifests.
 
 A manifest may also carry an `api_tokens` policy (`expiry_required`, `max_lifetime_days`,
-`write_by_default`, `exclusive`; `TokenPolicy` in `atlas-core`, `tokenPolicyFor` in client-core) that the
+`write_by_default`, `exclusive`; `TokenPolicy` in `atlas-core`, `token_policy_for` in atlas-client) that the
 server enforces for every API token that includes the app, taking the strictest when a token is
 for several. The vault's requires an expiry at most 365 days out and makes tokens read-only
 unless writes are opted in, and is `exclusive`: a vault token is for the vault alone (400
@@ -163,7 +157,7 @@ project-key machinery) is later work.
 
 #### Enabling an app
 
-`enableApp` in `packages/client-core/src/rootKey.ts` generates the app's 32-byte key and X25519
+enabling an app on the client (`crates/atlas-client/src/crypto/root_key.rs`) generates the app's 32-byte key and X25519
 identity, wraps them under the root ([Account root key](#account-root-key)), stores them with
 `PUT /auth/app-keys/:app` and then enables the app with `PUT /auth/apps/:app`. The key is set once:
 a device that loses a race gets 409 `key_already_stored`, loads the stored row from
@@ -179,7 +173,7 @@ answers 404 and 403), so no key row lands under the root for an app nothing can 
 
 The engine knows no app's rules. A manifest is the server's half of an app: its wire kinds and
 the fields the server acts on. The client's half is an **app definition**, which the app
-registers at start-up (`registerApp` in `packages/client-core/src/fieldPolicy.ts`,
+registers at start-up (`registerApp` in `dart/atlas_client/lib/policy.dart`,
 `atlas_client::apps::register_app` in Rust) and which lives in the app's repository (todo's is
 `@atlastodo/todo-core` and `atlas-todo-rules` in atlastodo/atlas-todo):
 
@@ -251,7 +245,7 @@ proxy, and a well-known path at the origin root could belong to something else t
 `protocol_version` is the newest sync protocol the server speaks (`SYNC_PROTOCOL`),
 `min_protocol_version` the oldest client it accepts. Capabilities are only ever added.
 
-`ApiClient.getDiscovery()` in client-core reads it. A server that predates the endpoint answers
+The client's discovery call (`crates/atlas-client/src/discovery.rs`, `api.dart`) reads it. A server that predates the endpoint answers
 404, or the web app's HTML in its place, and counts as legacy: protocol 1, no capabilities, todo.
 `assertServerCompatible` checks a minimum protocol, capabilities and apps and throws
 `ServerIncompatibleError`; the app runs it before signing in or up (`auth/serverCompat.ts`) and
@@ -280,7 +274,7 @@ A delete is a tombstone with its own timestamp. Field writes older than the tomb
 hidden. A field written after the tombstone is visible again, so an edit made after a delete
 brings the entity back.
 
-The rule runs on every client (`packages/client-core`) and on the server, which folds each pushed
+The rule runs on every client (`crates/atlas-client`) and on the server, which folds each pushed
 op into the snapshot state with the same comparison. `test-vectors/conflict_vectors.json` holds
 the cases both resolve; the server test pushes them one at a time and in reverse as one batch.
 
@@ -305,7 +299,7 @@ What this means in practice:
 
 ### On the device
 
-`LocalStore` (`packages/client-core/src/store.ts`) is the client's source of truth. A local edit:
+The local store (`crates/atlas-client/src/store.rs`; the app's own in its repository) is the client's source of truth. A local edit:
 
 1. gets an HLC stamp,
 2. updates the in-memory read model at once, so the UI never waits for the network,
@@ -366,7 +360,7 @@ instead of silently dropping messages.
 Every sync request carries the client's protocol version (`x-atlas-sync-protocol`, or a
 `protocol` query parameter on the WebSocket). The server answers `426 Upgrade Required` below its
 minimum, and the app asks the user to update. The minimum is 7, the current version
-(`MIN_SYNC_PROTOCOL` in `sync/mod.rs`, `SYNC_PROTOCOL` in `realtime.ts`). The minimums exist because
+(`MIN_SYNC_PROTOCOL` in `sync/mod.rs`, `SYNC_PROTOCOL` in `crates/atlas-client`). The minimums exist because
 older builds do harm that the server cannot detect:
 
 - 3: load every project key and encrypt with the project's canonical key. Older builds minted
@@ -522,7 +516,7 @@ Every authenticated request also checks that the token's device still has a live
 family, so signing a device out (or ending its session from another one) takes effect on its
 next request, not when its access token expires.
 
-The client takes care not to trip this itself (`packages/client-core/src/api.ts`):
+The client takes care not to trip this itself (`crates/atlas-client/src/api.rs`, `dart/atlas_client/lib/api.dart`):
 
 - Concurrent 401s share one rotation. A cold start fires a sync, `me()` and `listInvites()`
   together with an expired token. If each refreshed on its own, the loser would present the token
@@ -541,7 +535,7 @@ The client takes care not to trip this itself (`packages/client-core/src/api.ts`
 ### API tokens
 
 Integrations sign in with a personal API token instead of a password
-(`crates/atlas-server/src/auth/api_tokens.rs`, `packages/client-core/src/crypto/apiToken.ts`;
+(`crates/atlas-server/src/auth/api_tokens.rs`, `crates/atlas-client/src/crypto/api_token.rs`;
 usage in [integrations.md](./integrations.md)).
 
 - **Creating a token.** The app generates it: a 16-byte id and a 32-byte secret. HKDF over the
@@ -606,7 +600,7 @@ The unlocked E2EE keys are covered under [Key storage on the client](#key-storag
 
 ## End-to-end encryption
 
-All cryptography runs on the client (`packages/client-core/src/crypto`). The server stores only
+All cryptography runs on the client (`crates/atlas-client/src/crypto`). The server stores only
 ciphertext and wrapped keys.
 
 ### Key hierarchy
@@ -656,7 +650,7 @@ the recovery key (`users.recovery_encrypted_dek`, `users.recovery_encrypted_priv
 
 Atlas is becoming a suite of apps on one account. Each app gets its own key, and one account root
 key sits above them (`crates/atlas-server/src/auth/root_key.rs`,
-`packages/client-core/src/crypto/rootKey.ts` for the formats, `packages/client-core/src/rootKey.ts`
+`crates/atlas-client/src/crypto/root_key.rs` for the formats, `dart/atlas_client/lib/account.dart`
 for the flows; vectors in `test-vectors/root_key_vectors.json`).
 
 - **Slots.** An unlock slot is the root wrapped under that slot's 32-byte key with AES-256-GCM:
@@ -721,8 +715,8 @@ for the flows; vectors in `test-vectors/root_key_vectors.json`).
 ### Passkeys
 
 Passkeys sign in and unlock (`crates/atlas-server/src/auth/passkeys.rs` for the routes,
-`auth/webauthn.rs` for the relying party, `packages/client-core/src/crypto/passkey.ts` and
-`passkeys.ts` on the client; vectors in `test-vectors/passkey_vectors.json`). They are on when
+`auth/webauthn.rs` for the relying party, `crates/atlas-client/src/crypto/passkey.rs` and
+`passkeys.dart` on the client; vectors in `test-vectors/passkey_vectors.json`). They are on when
 the server has `WEBAUTHN_RP_ID`, which adds the `passkeys` capability to discovery.
 
 - **PRF is required.** Every ceremony asks for the WebAuthn PRF extension with one fixed input,
@@ -784,7 +778,7 @@ password and the MEK never leave the device.
 Each account names its KDF version and parameters (`users.kdf_version`, `users.kdf_params`). The
 KDF turns the password and salt into a 32-byte master key, and HKDF expands that into the auth
 hash (`atlas-auth-v1`) and the MEK (`atlas-mek-v1`), the same for every version. The code is
-`packages/client-core/src/crypto/kdf.ts`, with shared vectors in
+`crates/atlas-client/src/crypto/kdf.rs`, with shared vectors in
 `test-vectors/password_kdf_vectors.json`.
 
 - Version 2 is the current one: Argon2id (RFC 9106, v1.3) over the NFC-normalized password, with
@@ -819,7 +813,7 @@ fingerprint.
 
 The associated data binds the value to the envelope version, the wire kind, the entity id, the
 wire field (its tag, or a public field's name), the key scope (`personal` or `project:<id>`) and
-the key id. A value copied somewhere else does not open (`crypto/field.ts`). The tag is
+the key id. A value copied somewhere else does not open (`crypto/mod.rs`). The tag is
 `HMAC-SHA256` over the entity id, kind and field under a key HKDF derives from the encrypting key,
 so the same field of two entities, or of one entity under two keys, has unrelated tags. A move or a
 key rotation gives a field a new tag; the superseded row stays on the server, and clients resolve
@@ -834,7 +828,7 @@ field name in their associated data), which are still read.
 
 The key is the project's PEK if the entity belongs to a shared project, and the DEK otherwise. A
 value is only opened with a key of the scope its entity is in, and automatic repairs only
-re-encrypt within that scope (`scope.ts`).
+re-encrypt within that scope (`scope.rs`).
 
 Clients before sync protocol 4 wrote `{ "__enc": 1, "iv": …, "ct": … }` with nothing bound and no
 padding. It is still read and never written; see
@@ -879,7 +873,7 @@ A project shared before project keys existed gets its first key from its owner's
 
 An owner signs each delivery with its Ed25519 identity key. The signature covers a
 length-prefixed encoding of a domain string, the project id, the recipient's id, the key id and
-the sealed bytes (`crypto/identity.ts`, vectors in `test-vectors/identity_vectors.json`). The
+the sealed bytes (`crypto/identity.rs`, vectors in `test-vectors/identity_vectors.json`). The
 server stores the signature with the signer and hands both back with the signer's published
 keys. It checks only that the signature is well formed. The recipient verifies it against the
 key it pinned for that owner.
@@ -912,7 +906,7 @@ Apart from the owners' signatures, none of that is authenticated. So the client 
 within what the user did, and records those decisions in its own encrypted state.
 
 The state is fields of one `preference` entity, encrypted under the DEK and synced across the
-user's devices, so the server cannot forge it (`packages/client-core/src/trust.ts`). Each fact is
+user's devices, so the server cannot forge it (`crates/atlas-client/src/trust.rs`). Each fact is
 its own field, so two devices recording different facts never overwrite each other, and the
 field's encryption binds the value to its name.
 
@@ -945,7 +939,7 @@ device that never receives the entity loads keys as an upgraded account used to,
 plaintext as old-client content. Closing that needs the facts in key material the server must hand
 over, which is not done yet.
 
-Loading a sealed key follows these rules (`projectKeys.ts`):
+Loading a sealed key follows these rules (`project_keys.rs`):
 
 - Anyone can seal a key to the user's public key, so a sealed key loads only with its owner's
   signature under the key pinned for that owner, and only for a project whose invite the user
@@ -1017,7 +1011,7 @@ chunked (current)                        single-shot (older clients; still read)
 then per chunk: ciphertext || 16-byte tag
 ```
 
-Chunked blobs follow the STREAM construction (`crypto/blob.ts`): 64 KiB chunks, where chunk `i`
+Chunked blobs follow the STREAM construction (`crypto/blob.rs`): 64 KiB chunks, where chunk `i`
 uses the nonce `prefix || u32(i)` and authenticates the header plus a flag marking the final
 chunk. A client can encrypt, upload, download and decrypt without holding the whole file, and
 truncated, reordered or appended chunks fail to decrypt.
@@ -1095,7 +1089,7 @@ sealed to, so the old phrase stops working at once.
 
 Every public-key step has a post-quantum half, so recording today's traffic does not let a future
 quantum computer open it ([ADR 0007](decisions/0007-hybrid-post-quantum-keys.md)). Formats are
-pinned by `test-vectors/pq_vectors.json`, which the TypeScript and Rust clients both assert.
+pinned by `test-vectors/pq_vectors.json`, which the Rust and Dart tests both assert.
 
 | Key                          | Derived from                                                | Use                                                               |
 | ---------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------- |

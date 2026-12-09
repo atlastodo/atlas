@@ -55,6 +55,7 @@ exceptions = [
     { name = "atlas-core", allow = ["AGPL-3.0-only"] },
     { name = "atlas-server", allow = ["AGPL-3.0-only"] },
     { name = "atlas-client", allow = ["AGPL-3.0-only"] },
+    { name = "atlas-bridge", allow = ["AGPL-3.0-only"] },
 ]
 
 [bans]

@@ -683,6 +683,9 @@ impl Store {
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    return js_sys::Date::now() as u64;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

@@ -1,8 +1,8 @@
 # Contributing to Atlas
 
 Thanks for your interest. This repository is Atlas core: the Rust sync server, the Rust client
-crate, and the TypeScript client core packages. The todo app itself (the React Native +
-Expo UI for Android, the web and the desktop) lives in
+crates, the client core the apps load (`crates/atlas-bridge`) and the Dart client packages
+(`dart/`). The todo app itself (the Flutter UI for Android, the web and the desktop) lives in
 [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), with its own contributing guide;
 UI bugs and features go there. This guide covers the setup, the checks and how changes get merged.
 For a map of the code, start with [docs/architecture.md](./docs/architecture.md).
@@ -88,7 +88,6 @@ export DATABASE_URL=postgres://atlas:atlas@localhost:5432/atlas_dev
 export TEST_DATABASE_URL=postgres://atlas:atlas@localhost:5432/atlas_test
 export JWT_SECRET=$(openssl rand -hex 32)
 
-bun install
 cargo run -p atlas-server            # API on :8080, migrates on start
 ```
 
@@ -101,36 +100,28 @@ The devenv scripts are short shell in `devenv.nix`. Without devenv, `test:all` a
 ```sh
 # test:all (PostgreSQL running, TEST_DATABASE_URL set)
 cargo nextest run --workspace
-(cd packages/client-core && bun run test)
-(cd packages/sdk && bun run test)
+dart/test.sh                         # needs the Dart SDK
 
 # lint
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
-bun run --filter '*' typecheck
-bunx oxlint .
-bun fmt --check
-node scripts/third-party-licenses.mjs --check
+(cd dart && dart format --output=none --set-exit-if-changed .)
 ```
-
-If you change dependencies without Nix, `nix/bun.nix` can't be regenerated (`nix:bun-lock`). Say
-so in the pull request and the maintainer will regenerate it.
 
 ## Scripts
 
-All of these run inside `devenv shell` (without it, see [Without Nix](#without-nix)). The root
-`package.json` has no scripts.
+All of these run inside `devenv shell` (without it, see [Without Nix](#without-nix)).
 
 | Script                   | What it does                                                          |
 | ------------------------ | --------------------------------------------------------------------- |
 | `dev`                    | the server (cargo watch) on :8080, serving the pinned web app         |
-| `nix:bun-lock`           | regenerate `nix/bun.nix` after a `bun.lock` change                    |
-| `deps:update`            | refresh what Dependabot can't (locks, Bun pins, app web pins)         |
+| `deps:update`            | refresh what Dependabot can't (the Nix and devenv locks, Cargo.lock)  |
 | `db:migrate`, `db:reset` | apply or reset the migrations                                         |
 | `test:all`               | every test suite (see below)                                          |
-| `lint`                   | rustfmt check, clippy, TypeScript checks, oxlint, `bun fmt`, licences |
-| `fmt`                    | rustfmt and `bun fmt`                                                 |
-| `packages:pack`          | pack the core packages' npm tarballs into `dist-packages/`            |
+| `lint`                   | rustfmt check, clippy, `dart format` check, the devenv.lock check     |
+| `fmt`                    | rustfmt and `dart format`                                             |
+| `core:build`             | build the client core's release archives into `dist-core/`            |
+| `dart:test`              | format, analyze and test the Dart packages (`dart/test.sh`)           |
 | `version:bump`           | release helper, maintainers only                                      |
 
 The full-suite script is `test:all`, not `test`: a script named `test` collides with the shell
@@ -141,16 +132,17 @@ builtin.
 `test:all` runs, in order and stopping at the first failure:
 
 1. `cargo nextest run --workspace`
-2. `bun test` in `packages/client-core` and `packages/sdk` (each package's `test` script)
+2. `dart/test.sh`: builds the bridge, then formats, analyzes and tests each Dart package
 
 `lint` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets --no-deps -D warnings`,
-`bun check` for every core package, `oxlint .`, `bun fmt --check` and the licence check.
+the `dart format` check and the devenv.lock check.
 `fmt` fixes the formatting.
 
 Each package has its own runner. To run one test:
 
 - Rust: `cargo nextest run -p atlas-server <name>`
-- `packages/*`: `cd packages/sdk && bun run test src/foo.test.ts`
+- `dart/*`: `cd dart/atlas_client && dart test test/foo_test.dart`, with `ATLAS_BRIDGE_LIB` set to a
+  built `libatlas_bridge.so` (as `dart/test.sh` does)
 
 Where the tests live:
 
@@ -158,19 +150,19 @@ Where the tests live:
 - `crates/atlas-server/tests/`: integration tests over HTTP. They need PostgreSQL running
   (`devenv up`, or the container from [Without Nix](#without-nix)) and migrate
   `TEST_DATABASE_URL` themselves.
-- `packages/*/src/*.test.ts`: next to the code they test.
+- `dart/*/test/`: each Dart package's tests.
 - `manifests/`: the app manifests (entity kinds and their plaintext fields), compiled into the
   server and bundled by the clients; both sides test against them.
 - `test-vectors/`: JSON fixtures. Conflict resolution, scope rules and recovery challenges are read
-  by both the Rust and the TypeScript tests, so the two sides agree. The merge rule exists in TypeScript
-  (`packages/client-core`) and in the server's SQL fold (`crates/atlas-server/src/sync/apply.rs`). If
+  by both the Rust and the Dart tests, so the two sides agree. The merge rule exists in Rust
+  (`crates/atlas-client`) and in the server's SQL fold (`crates/atlas-server/src/sync/apply.rs`). If
   you change one side of that logic, change the other and extend the vectors.
 
 ## App rules and UI text
 
 Core has no app's rules or UI text. Atlas Todo's (task rules, recurrence, quick add, filters,
 the i18n catalogs) live in its repository,
-[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), in `packages/todo-core`; an app
+[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), in the Flutter app; an app
 tells core about its kinds with an app definition (see
 [App definitions](docs/architecture.md#app-definitions)). A change there needs no change here.
 
@@ -186,7 +178,7 @@ tells core about its kinds with an app definition (see
 - Add tests for new behaviour.
 - Don't edit a version number. Versions move in lockstep across all manifests and only change
   in release commits.
-- Don't commit secrets, `.env` files or build output (`target/`, `dist/`, `dist-packages/`).
+- Don't commit secrets, `.env` files or build output (`target/`, `dist/`, `dist-core/`).
 - Security problems go through [SECURITY.md](./SECURITY.md), not a public issue or PR.
 
 ### Branches and releases
@@ -197,7 +189,7 @@ Commits; the rest of this section is what the maintainer does. A push to `dev` o
 the moving `dev` Docker image. The maintainer tags pre-releases (`v0.1.4-rc.1`) on `dev`,
 and when one is good, merges `dev` into `main` through a pull request (`main` takes no direct pushes)
 and tags the stable `v0.1.4`. Pre-releases go to
-GitHub as prereleases, to Docker as `0.1.4-rc.1` and to npm under `next`. Details in
+GitHub as prereleases, and to Docker as `0.1.4-rc.1`. Details in
 [docs/releasing.md](./docs/releasing.md).
 
 ### What CI runs
@@ -206,18 +198,18 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and on pu
 push to `dev` runs it for the changed paths before building the `dev` image, and a tag runs
 the full suite. Pull requests from forks need no secrets, so they get the same checks:
 
-| Check             | What it runs                                                                     |
-| ----------------- | -------------------------------------------------------------------------------- |
-| Lint (Rust)       | `cargo fmt --check`, clippy with `-D warnings`                                   |
-| Lint (TypeScript) | typecheck of the core packages; licence check; oxlint; `bun fmt --check`         |
-| MSRV              | `cargo check` on the minimum Rust version (1.94)                                 |
-| Test (Rust)       | `cargo nextest run --workspace` against PostgreSQL 16                            |
-| Test (TypeScript) | `bun test` in client-core and sdk; the packed packages installed as a consumer's |
-| Audit (Rust)      | `cargo deny check` (allowed to fail)                                             |
-| Audit (JS)        | `bun audit` (allowed to fail)                                                    |
+| Check          | What it runs                                                                  |
+| -------------- | ----------------------------------------------------------------------------- |
+| Lint           | devenv.lock against flake.lock                                                |
+| Lint (Rust)    | `cargo fmt --check`, clippy with `-D warnings`                                |
+| MSRV           | `cargo check` on the minimum Rust version (1.94)                              |
+| Test (Rust)    | `cargo nextest run --workspace` against PostgreSQL 16                         |
+| Core binaries  | the client core for Android, Linux and the web (`scripts/build-core-binaries.sh`) |
+| Test (Dart)    | `dart/test.sh`: format, analyze and test the Dart packages                    |
+| Audit (Rust)   | `cargo deny check` (allowed to fail)                                          |
 
 The audits are informational, so a red audit check on a pull request does not block it.
-Fixable advisories are fixed with `overrides` or a dependency bump, not ignored.
+Fixable advisories are fixed with a dependency bump, not ignored.
 
 ## Bug reports from the app
 

@@ -1,19 +1,25 @@
-//! End-to-end encryption, byte for byte with `packages/client-core/src/crypto`. Every format here
-//! is pinned by a fixture in `test-vectors/` that the TypeScript tests assert as well.
+//! End-to-end encryption. Every format here is pinned by a fixture in `test-vectors/`, which the
+//! Dart tests assert as well (and the 0.1 TypeScript client core did, byte for byte).
 
 mod api_token;
 mod bip39;
+mod blob;
 mod identity;
+mod invite_preview;
 mod kdf;
 mod keyring;
+mod passkey;
 mod pq;
 mod root_key;
 
 pub use api_token::*;
 pub use bip39::*;
+pub use blob::*;
 pub use identity::*;
+pub use invite_preview::*;
 pub use kdf::*;
 pub use keyring::*;
+pub use passkey::*;
 pub use pq::*;
 pub use root_key::*;
 
@@ -569,6 +575,75 @@ pub fn unseal_key(sealed: &SealedKey, recipient_secret: &[u8; 32]) -> CryptoResu
     let shared = x25519_shared(recipient_secret, &ephemeral);
     let key = hkdf32(&shared, None, "atlas-seal-v1");
     decrypt_aes_gcm(&key, &sealed.encrypted_key, &[])
+}
+
+/// A fresh X25519 secret and its public key (hex).
+pub fn generate_x25519_keypair() -> ([u8; 32], String) {
+    let secret: [u8; 32] = random_bytes();
+    let public = x25519_public_key(&secret);
+    (secret, public)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attachment keys (envelope.ts)
+
+/// `{ v: 2, kid, iv, ct }`: an attachment's key (AEK) wrapped by a scope key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedAttachmentKey {
+    pub v: u8,
+    pub kid: String,
+    pub iv: String,
+    pub ct: String,
+}
+
+fn attachment_key_aad(attachment_id: &str, scope: &KeyScope, kid: &str) -> Vec<u8> {
+    json_aad(&[
+        "atlas-attachment-key".into(),
+        2.into(),
+        attachment_id.into(),
+        scope.label().into(),
+        kid.into(),
+    ])
+}
+
+/// `aek` wrapped by `key` (id `kid`, of `scope`), bound to `attachment_id`.
+pub fn wrap_attachment_key(
+    aek: &[u8],
+    key: &[u8],
+    kid: &str,
+    scope: &KeyScope,
+    attachment_id: &str,
+) -> CryptoResult<WrappedAttachmentKey> {
+    let p = encrypt_aes_gcm(key, aek, &attachment_key_aad(attachment_id, scope, kid))?;
+    Ok(WrappedAttachmentKey {
+        v: 2,
+        kid: kid.to_owned(),
+        iv: p.iv,
+        ct: p.ct,
+    })
+}
+
+/// Opens a bound wrapped key (`v: 2`), or an older client's unbound `{ iv, ct }`.
+pub fn unwrap_attachment_key(
+    wrapped: &Value,
+    key: &[u8],
+    scope: &KeyScope,
+    attachment_id: &str,
+) -> CryptoResult<Vec<u8>> {
+    let payload: EncryptedPayload = serde_json::from_value(wrapped.clone())
+        .map_err(|_| CryptoError::new("not a wrapped attachment key"))?;
+    match (
+        wrapped.get("v").and_then(Value::as_u64),
+        wrapped.get("kid").and_then(Value::as_str),
+    ) {
+        (Some(2), Some(kid)) => decrypt_aes_gcm(
+            key,
+            &payload,
+            &attachment_key_aad(attachment_id, scope, kid),
+        ),
+        (None, _) => decrypt_aes_gcm(key, &payload, &[]),
+        _ => Err(CryptoError::new("unknown attachment key wrap")),
+    }
 }
 
 /// A fresh random v4 UUID string.

@@ -44,6 +44,52 @@ impl PqIdentity {
     }
 }
 
+/// ML-DSA-65 over `message` (empty context) with the key of `seed` (FIPS 204 ξ): hedged, or
+/// deterministic for the vectors.
+pub fn ml_dsa_sign_seed(seed: &[u8; 32], message: &[u8], deterministic: bool) -> Vec<u8> {
+    let key = SigningKey::<MlDsa65>::from_seed(&(*seed).into());
+    let rnd: [u8; 32] = if deterministic {
+        [0; 32]
+    } else {
+        random_bytes()
+    };
+    // M' = 0 ‖ |ctx| ‖ ctx ‖ M with an empty context (FIPS 204, Algorithm 2).
+    key.expanded_key()
+        .sign_internal(&[&[0u8, 0u8], message], &rnd.into())
+        .encode()
+        .to_vec()
+}
+
+impl PqIdentity {
+    /// The ML-DSA-65 seed the identity signs with.
+    pub fn signing_seed(&self) -> &[u8; 32] {
+        &self.signing_seed
+    }
+
+    /// A post-quantum identity's signing half alone, from its ML-DSA-65 seed.
+    pub fn from_signing_seed(signing_seed: [u8; 32]) -> PqIdentity {
+        PqIdentity {
+            kem_seed: [0; 32],
+            kem_public_key: String::new(),
+            signing_public_key: ml_dsa_public_key(&signing_seed),
+            signing_seed,
+        }
+    }
+}
+
+impl PqIdentity {
+    /// Hedged ML-DSA-65 over `message` (empty context), as senders sign.
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let rnd: [u8; 32] = random_bytes();
+        // M' = 0 ‖ |ctx| ‖ ctx ‖ M with an empty context (FIPS 204, Algorithm 2).
+        SigningKey::<MlDsa65>::from_seed(&self.signing_seed.into())
+            .expanded_key()
+            .sign_internal(&[&[0u8, 0u8], message], &rnd.into())
+            .encode()
+            .to_vec()
+    }
+}
+
 impl Drop for PqIdentity {
     fn drop(&mut self) {
         self.kem_seed = [0; 32];

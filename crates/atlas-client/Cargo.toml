@@ -39,4 +39,15 @@ jiff = { version = "1.0", default-features = false, features = [
 ] }
 # Blocking HTTP over rustls with the ring provider (as the server's sqlx) and the webpki roots, so
 # the static binaries need no system TLS library or certificate store.
-ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+# The blocking HTTP transport of API-token sessions; off for hosts that do their own I/O
+# (atlas-bridge, wasm32).
+ureq = { version = "3", default-features = false, features = ["rustls", "json"], optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+uuid = { workspace = true, features = ["v4", "v5", "js"] }
+js-sys = "0.3"
+
+[features]
+default = ["http"]
+http = ["dep:ureq"]

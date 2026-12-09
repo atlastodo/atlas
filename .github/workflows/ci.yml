@@ -40,15 +40,16 @@ jobs:
   # runs the full suite for that commit.
   changes:
     name: Changes
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       nix: ${{ steps.filter.outputs.nix }}
-      lint_ts: ${{ steps.filter.outputs.lint_ts }}
-      test_ts: ${{ steps.filter.outputs.test_ts }}
+      lint: ${{ steps.filter.outputs.lint }}
+      core: ${{ steps.filter.outputs.core }}
+      test_dart: ${{ steps.filter.outputs.test_dart }}
       deps: ${{ steps.filter.outputs.deps }}
     steps:
       - id: filter
@@ -62,7 +63,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          set_all() { for k in rust nix lint_ts test_ts deps; do echo "$k=$1" >>"$GITHUB_OUTPUT"; done; }
+          set_all() { for k in rust nix lint core test_dart deps; do echo "$k=$1" >>"$GITHUB_OUTPUT"; done; }
           case "$EVENT" in
             schedule)
               set_all false
@@ -84,22 +85,22 @@ jobs:
           esac
           # The compare API lists at most 300 files; past that, assume everything changed.
           if [ "$(grep -c . <<<"$files")" -ge 300 ]; then set_all true; exit 0; fi
-          ci='^(\.github/workflows/ci\.yml|\.bun-version)$'
+          ci='^\.github/workflows/ci\.yml$'
           rust="^(crates/|migrations/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.config/nextest\.toml$|deny\.toml$)|$ci"
-          shared="^(packages/|package\.json$|bun\.lock$|test-vectors/|manifests/)|$ci"
           # The flake's packages build from the Rust tree with the flake's nixpkgs.
           nix="^(flake\.(nix|lock)$|nix/)|$rust|^manifests/|^test-vectors/|^apps\.lock\.json$"
-          deps="^(Cargo\.(toml|lock)|deny\.toml|bun\.lock|package\.json|crates/[^/]+/Cargo\.toml|packages/[^/]+/package\.json)$|$ci"
+          deps="^(Cargo\.(toml|lock)|deny\.toml|crates/[^/]+/Cargo\.toml)$|$ci"
           has() { if grep -qE "$1" <<<"$files"; then echo true; else echo false; fi; }
-          # Prettier checks Markdown, YAML and JSON too, so anything outside the Rust tree lints.
-          lints() { if grep -vE "$rust" <<<"$files" | grep -q .; then echo true; else has "$ci"; fi; }
           {
-            # The server compiles manifests/ in, and the Rust client asserts test-vectors/; kept out of
-            # $rust so Prettier still lints them.
+            # The server compiles manifests/ in, and the Rust client asserts test-vectors/.
             echo "rust=$(has "$rust|^manifests/|^test-vectors/")"
             echo "nix=$(has "$nix")"
-            echo "lint_ts=$(lints)"
-            echo "test_ts=$(has "$shared|^scripts/(build|pack|smoke)-core-packages?\.")"
+            # devenv.lock against flake.lock.
+            echo "lint=$(has "^(flake\.lock|devenv\.(lock|yaml|nix))$|^scripts/|$ci")"
+            # The client core the apps load: crates/atlas-bridge over atlas-client.
+            echo "core=$(has "^crates/atlas-(bridge|client|core)/|^Cargo\.lock$|^rust-toolchain\.toml$|^scripts/build-core-binaries\.sh$|$ci")"
+            # The Dart packages, on the same core.
+            echo "test_dart=$(has "^dart/|^test-vectors/|^crates/atlas-(bridge|client|core)/|^Cargo\.lock$|^rust-toolchain\.toml$|$ci")"
             echo "deps=$(has "$deps")"
           } >>"$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
@@ -108,7 +109,7 @@ jobs:
     name: Lint (Rust)
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,11 +129,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 
-  lint-ts:
-    name: Lint (TypeScript)
+  lint:
+    name: Lint
     needs: changes
-    if: ${{ needs.changes.outputs.lint_ts == 'true' }}
-    runs-on: ubuntu-24.04
+    if: ${{ needs.changes.outputs.lint == 'true' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,29 +142,14 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: .bun-version
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-      - run: bun install --frozen-lockfile
-      # Every workspace that defines `typecheck` (`bun check`): the core packages.
-      - run: bun run --parallel --filter '*' typecheck
-      # The licences of the JS packages the builds ship, against an allow-list.
-      - run: node scripts/third-party-licenses.mjs --check
       # devenv.lock's copy of the flake's nixpkgs and rust-overlay must match flake.lock.
       - run: node scripts/check-devenv-lock.mjs
-      - run: bunx oxlint .
-      - run: bun fmt --check
 
   msrv:
     name: MSRV
     needs: changes
     if: ${{ needs.changes.outputs.deps == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,7 +182,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event.repository.private && '[{"arch":"x86_64","runner":"ubuntu-24.04"}]' || '[{"arch":"x86_64","runner":"ubuntu-24.04"},{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]') }}
+        include: ${{ fromJSON(github.event.repository.private && '[{"arch":"x86_64","runner":"ubuntu-latest"}]' || '[{"arch":"x86_64","runner":"ubuntu-latest"},{"arch":"aarch64","runner":"ubuntu-26.04-arm"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,7 +194,7 @@ jobs:
     name: Test (Rust)
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16-alpine
@@ -248,40 +234,61 @@ jobs:
       # .config/nextest.toml serializes the tests that share the instance_settings row.
       - run: cargo nextest run --workspace --locked
 
-  test-ts:
-    name: Test (TypeScript)
+  # The client core the apps load, built for every target as release.yml builds it
+  # (scripts/build-core-binaries.sh): Android, x86_64 Linux and WebAssembly.
+  core:
+    name: Core binaries
     needs: changes
-    if: ${{ needs.changes.outputs.test_ts == 'true' }}
-    runs-on: ubuntu-24.04
+    if: ${{ needs.changes.outputs.core == 'true' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          package-manager-cache: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: .bun-version
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-      - run: bun install --frozen-lockfile
-      # Each package's `test` script: `bun test`, every file in a fresh global (`--parallel`).
-      - name: client-core
-        working-directory: packages/client-core
-        run: bun run test
-      - name: sdk
-        working-directory: packages/sdk
-        run: bun run test
-      # The npm tarballs the release attaches, packed and installed as another repository would.
-      - name: Pack the core packages
+      # wasm-bindgen-cli must match the wasm-bindgen crate (Cargo.lock).
+      - name: Install Rust (rust-toolchain.toml) with the wasm32 target
         run: |
-          scripts/pack-core-packages.sh "$RUNNER_TEMP/packages"
-          scripts/smoke-core-packages.sh "$RUNNER_TEMP/packages"
+          rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: wasm-bindgen@0.2.130
+          fallback: none
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get install -y --no-install-recommends binaryen
+      # The core per Android ABI, with the runner's NDK.
+      - name: Install the Android Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-ndk
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - name: Build
+        run: scripts/build-core-binaries.sh "$RUNNER_TEMP/core"
+
+  # The Dart client packages (dart/: atlas_core, atlas_client, atlas_sdk), each formatted, analyzed
+  # and tested against the core built from this checkout (dart/test.sh). atlas_sdk's end-to-end
+  # test needs a running server and skips here.
+  test-dart:
+    name: Test (Dart)
+    needs: changes
+    if: ${{ needs.changes.outputs.test_dart == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        with:
+          sdk: "3.14.1"
+      - run: dart/test.sh
 
   # The audits surface advisories without blocking: they often sit in un-updatable transitive
   # deps. Fixable ones go in `overrides` (JS) or a dependency bump, never an ignore list.
@@ -289,7 +296,7 @@ jobs:
     name: Audit (Rust)
     needs: changes
     if: ${{ needs.changes.outputs.deps == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,19 +310,3 @@ jobs:
           fallback: none
       # Advisories, licences, bans and sources, per deny.toml.
       - run: cargo deny check
-
-  audit-js:
-    name: Audit (JS)
-    needs: changes
-    if: ${{ needs.changes.outputs.deps == 'true' }}
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: .bun-version
-      # Reads bun.lock only; no install needed.
-      - run: bun audit

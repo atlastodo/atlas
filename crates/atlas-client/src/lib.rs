@@ -1,9 +1,8 @@
 //! `atlas-client`: a headless Atlas client in Rust, the engine the apps' CLIs and other
 //! integrations build on (by git tag).
 //!
-//! The apps keep the TypeScript client core (`packages/client-core`); this crate
-//! reimplements what an integration needs at parity with it, and the shared fixtures in
-//! `test-vectors/` keep the two honest:
+//! It is also the client core the apps load, through `crates/atlas-bridge`; the shared fixtures
+//! in `test-vectors/` pin its formats and rules (the Dart packages assert them too):
 //!
 //! - [`crypto`]: key derivation, wraps, field envelopes, sealed boxes, signatures.
 //! - [`apps`], [`field_policy`]: the app definitions apps register (their kinds, scope links and

@@ -127,41 +127,32 @@ services:
   `completed` or `created` → whatever should happen next. The first run, without a cursor, only
   returns the starting cursor.
 
-## Scripts in TypeScript or Rust
+## Scripts in Dart or Rust
 
-`packages/sdk` (`@atlastodo/sdk`) is the TypeScript side: `TokenSession.connect` opens an API-token
-session, syncs the account into memory and loads the shared projects' keys; an app's own client
-sits on top of it after registering the app's definition (`registerApp` in
-`@atlastodo/client-core`). The apps' clients live with their rules: todo's `AtlasClient`
-(`tasks()`, `createTask()`, `completeTask()`, `changes()`, …) in `@atlastodo/todo-core`
-(atlastodo/atlas-todo), the vault's `VaultClient` in `@atlastodo/vault-core/client`
-(atlastodo/atlas-vault; until core 0.1.15 it was the SDK's). The apps' CLIs are built on
-`crates/atlas-client`, the same engine in Rust (`AtlasClient::connect`, `atlas_client::apps`);
-the fixtures in `test-vectors/` hold the two at parity.
+`dart/atlas_sdk` is the Dart side: `TokenSession.connect` opens an API-token session, syncs the
+account into a `MemoryStore` and loads the shared projects' keys, after the app's definition is
+registered (`registerApp` in `dart/atlas_client`). Depend on it by git tag:
 
-Every release attaches the SDK and the package it builds on as npm tarballs
-(`atlastodo-sdk-X.Y.Z.tgz`, `atlastodo-client-core-X.Y.Z.tgz`: ESM with type declarations, for
-Node and bundlers), and publishes them to npm as `@atlastodo/sdk` and `@atlastodo/client-core`
-once publishing is on (`npm install @atlastodo/sdk`; an rc under the `next` tag). For a version
-not on npm, install the release tarballs, with an `override` for the one the SDK depends on.
-(`@atlastodo/shared`, the vault's item rules, was published up to 0.1.15; they are
-`@atlastodo/vault-core`'s now.)
-
-```json
-{
-  "dependencies": {
-    "@atlastodo/sdk": "https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlastodo-sdk-X.Y.Z.tgz"
-  },
-  "overrides": {
-    "@atlastodo/client-core": "https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlastodo-client-core-X.Y.Z.tgz"
-  }
-}
+```yaml
+dependencies:
+  atlas_sdk:
+    git:
+      url: https://github.com/atlastodo/atlas
+      path: dart/atlas_sdk
+      ref: vX.Y.Z
 ```
 
-`@atlastodo/sdk/testing` exports the in-memory `FakeServer` the SDK's own tests run against (and the
-apps' tests too). The Rust client is not published on crates.io: depend on it by git tag
-(`atlas-client = { git = "https://github.com/atlastodo/atlas", tag = "vX.Y.Z" }`), as the apps'
-CLIs do; `atlas_client::testing::FakeServer` is its in-memory server.
+It runs its crypto in the Rust client core, so a program needs `libatlas_bridge.so` from the
+release's `atlas-core-X.Y.Z-linux-x86_64.tar.gz`, next to the executable or named by
+`ATLAS_BRIDGE_LIB`.
+
+The apps' CLIs are built on `crates/atlas-client`, the same engine in Rust
+(`AtlasClient::connect`, `atlas_client::apps`). The Rust client is not published on crates.io:
+depend on it by git tag (`atlas-client = { git = "https://github.com/atlastodo/atlas", tag =
+"vX.Y.Z" }`), as the apps' CLIs do; `atlas_client::testing::FakeServer` is its in-memory server.
+
+Up to 0.1.x core also shipped a TypeScript SDK, `@atlastodo/sdk` on `@atlastodo/client-core`
+(npm), which Atlas Journal and Atlas Vault still use at 0.1.x; 0.2 no longer builds it.
 
 ## How it works
 

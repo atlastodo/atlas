@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-/// `test-vectors/conflict_vectors.json`, as `packages/client-core/src/conflict.test.ts` runs it:
+/// `test-vectors/conflict_vectors.json`, as the 0.1 TypeScript client core ran it:
 /// each scenario's ops arrive in wire form and resolve to the expected entity in any order, batched
 /// or not, and when delivered twice.
 #[test]
