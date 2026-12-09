@@ -110,6 +110,10 @@ Future<SignupResult> signUp(
   String? invite,
   String? deviceName,
 
+  /// The install key (docs/architecture.md, Accounts and sessions): this install's earlier
+  /// sessions are signed out, so it stays one device.
+  String? installKey,
+
   /// SY-P-4: instead of a password, a passkey (its slot holds the root key); [passkeyName] names it.
   PasskeyAuthenticator? passkey,
   String? passkeyName,
@@ -149,6 +153,7 @@ Future<SignupResult> signUp(
     'display_name': displayName,
     'invite': ?invite,
     'device_name': ?deviceName,
+    'install_key': ?installKey,
     'salt': salt,
     'public_key': identity.publicKey,
     'recovery_public_key': recovery.auth.publicKey,
@@ -183,7 +188,13 @@ Future<SignupResult> signUp(
   return SignupResult(session, phrase);
 }
 
-Future<AccountSession> signIn(AtlasApi api, {required String email, required String password, String? deviceName}) async {
+Future<AccountSession> signIn(
+  AtlasApi api, {
+  required String email,
+  required String password,
+  String? deviceName,
+  String? installKey,
+}) async {
   email = normalizeEmail(email);
   final saltRes = await api.getSalt(email);
   if (saltRes['is_e2ee'] == false) throw const LegacyAccount();
@@ -191,7 +202,7 @@ Future<AccountSession> signIn(AtlasApi api, {required String email, required Str
   final salt = saltRes['salt'] as String?;
   if (salt == null) throw StateError('the server sent no salt for this account');
   final derived = await deriveAuthAndMek(password, salt, kdf);
-  final auth = await api.login(email, derived.authHash, deviceName: deviceName);
+  final auth = await api.login(email, derived.authHash, deviceName: deviceName, installKey: installKey);
   if (auth['encrypted_dek'] == null || auth['encrypted_private_key'] == null) throw const LegacyAccount();
   final keys = await openAccountKeys(auth, derived.mek);
   Uint8List? signing;
@@ -488,6 +499,7 @@ Future<AccountSession> recoverAccount(
   required String phrase,
   required String newPassword,
   String? deviceName,
+  String? installKey,
 }) async {
   email = normalizeEmail(email);
   if (!validateRecoveryPhrase(phrase)) throw const RecoveryPhraseMismatch();
@@ -531,7 +543,7 @@ Future<AccountSession> recoverAccount(
     ...await _recoveredRoot(rec, keys, next.mek, dek, privateKey),
   };
   await api.recover(body);
-  return signIn(api, email: email, password: newPassword, deviceName: deviceName);
+  return signIn(api, email: email, password: newPassword, deviceName: deviceName, installKey: installKey);
 }
 
 /// The root key part of a recovery (client-core's `recoveredRoot`): keep the root the recovery
@@ -568,10 +580,14 @@ Future<Map<String, Object?>> _recoveredRoot(Map rec, RecoveryKeys keys, Uint8Lis
 
 /// DT-2: whether [password] is the signed-in account's: it must open the account's root key slot
 /// (AES-GCM refuses any other key). Throws [StateError] when the account has no slot to check.
-Future<bool> verifyPassword(AtlasApi api, AccountSession session, String password) async {
+Future<bool> verifyPassword(AtlasApi api, AccountSession session, String password) async =>
+    checkPassword(await passwordCheck(api, session), session, password);
+
+/// What checks the account password without the server (docs/architecture.md, Login and the
+/// password KDF): the salt, the KDF and the password-wrapped root key slot. JSON, for the app to
+/// keep. Throws [StateError] for an account with no root key slot.
+Future<Map<String, Object?>> passwordCheck(AtlasApi api, AccountSession session) async {
   final saltRes = await api.getSalt(session.email);
-  final kdf = kdfFromWire(saltRes['kdf_version'], saltRes['kdf_params']) ?? PasswordKdf.legacy;
-  final d = await deriveAuthAndMek(password, saltRes['salt'] as String, kdf);
   Object? slot;
   try {
     slot = (await api.getRootKey())['encrypted_root_key'];
@@ -579,8 +595,15 @@ Future<bool> verifyPassword(AtlasApi api, AccountSession session, String passwor
     if (e.status != 404) rethrow;
   }
   if (slot is! Map) throw StateError('this account has no key slot to check the password against');
+  return {'salt': saltRes['salt'], 'kdf_version': saltRes['kdf_version'], 'kdf_params': saltRes['kdf_params'], 'slot': slot};
+}
+
+/// Whether [password] opens the root key slot in [check] (from [passwordCheck]); no server.
+Future<bool> checkPassword(Map<String, Object?> check, AccountSession session, String password) async {
+  final kdf = kdfFromWire(check['kdf_version'], check['kdf_params']) ?? PasswordKdf.legacy;
+  final d = await deriveAuthAndMek(password, check['salt'] as String, kdf);
   try {
-    await unwrapRootKey(slot, d.mek, session.userId, 'password');
+    await unwrapRootKey(check['slot'] as Map, d.mek, session.userId, 'password');
     return true;
   } on CryptoFailure {
     return false;
@@ -639,12 +662,22 @@ Future<Map> addPasskey(AtlasApi api, AccountSession session, PasskeyAuthenticato
 
 /// SY-P-2: signs in with a passkey (discoverable, or one of [email]'s): the passkey's PRF output
 /// opens the root key its slot holds, and the root key the todo app key.
-Future<AccountSession> signInWithPasskey(AtlasApi api, PasskeyAuthenticator authenticator, {String? email, String? deviceName}) async {
+Future<AccountSession> signInWithPasskey(
+  AtlasApi api,
+  PasskeyAuthenticator authenticator, {
+  String? email,
+  String? deviceName,
+  String? installKey,
+}) async {
   final options = await api.passkeyLoginOptions(email == null || email.trim().isEmpty ? null : normalizeEmail(email));
   final got = await authenticator.get(options);
   final prf = got.prfOutput;
   if (prf == null) throw const PasskeyPrfUnsupported();
-  final auth = await api.passkeyLogin(withoutPrfOutput(got.credential, registration: false), deviceName: deviceName);
+  final auth = await api.passkeyLogin(
+    withoutPrfOutput(got.credential, registration: false),
+    deviceName: deviceName,
+    installKey: installKey,
+  );
   final slot = auth['passkey'];
   if (slot is! Map) throw StateError('the sign-in carried no passkey slot');
   final userId = (auth['user'] as Map)['id'] as String;

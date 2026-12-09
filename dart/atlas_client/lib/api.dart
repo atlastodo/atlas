@@ -334,8 +334,11 @@ class AtlasApi {
       (await request<Map>('POST', '/auth/passkeys/login/options', {'email': ?email}))['options'] as Map;
 
   /// A session, plus `passkey` (the root key under its slot).
-  Future<Map> passkeyLogin(Map credential, {String? deviceName}) async =>
-      await request<Map>('POST', '/auth/passkeys/login', {'credential': credential, 'device_name': ?deviceName});
+  Future<Map> passkeyLogin(Map credential, {String? deviceName, String? installKey}) async => await request<Map>(
+    'POST',
+    '/auth/passkeys/login',
+    {'credential': credential, 'device_name': ?deviceName, 'install_key': ?installKey},
+  );
   Future<void> migrateRootKey(Map<String, Object?> body) => request<Object?>('POST', '/auth/root-key', body);
 
   /// SY-A-10: the account's signed-in devices (a list; older servers wrapped it in `sessions`).

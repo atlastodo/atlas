@@ -516,6 +516,14 @@ Every authenticated request also checks that the token's device still has a live
 family, so signing a device out (or ending its session from another one) takes effect on its
 next request, not when its access token expires.
 
+A sign-in (password, passkey, account creation or recovery) mints a new device id; the server
+never takes one from the request. With it the client sends a device name, shown in the account's
+device list, and an **install key**: a random value the app keeps for as long as it is installed,
+across sign-outs (a browser keeps one per origin). The server stores only its hash. A sign-in
+carrying the install key of live sessions of the same account signs those sessions out first, so
+signing out and in again, or signing in twice, leaves one entry per install.
+`dart/atlas_client`'s `signUp`, `signIn`, `signInWithPasskey` and `recoverAccount` take both.
+
 The client takes care not to trip this itself (`crates/atlas-client/src/api.rs`, `dart/atlas_client/lib/api.dart`):
 
 - Concurrent 401s share one rotation. A cold start fires a sync, `me()` and `listInvites()`
@@ -770,6 +778,12 @@ the server has `WEBAUTHN_RP_ID`, which adds the `passkeys` capability to discove
   route here except sign-up and sign-in is `InteractiveAuthUser`.
 
 ### Login and the password KDF
+
+A signed-in client can check the account password without the server, for example before a
+plaintext export made offline. `passwordCheck` fetches the material once (the salt, the KDF and
+the password-wrapped root key slot) and the app keeps it; `checkPassword` derives the MEK from a
+password and opens that slot, as the online check does. The device already holds the opened
+keys, so keeping the slot gives someone with the device nothing new.
 
 The client asks for the account's salt and KDF (`GET /auth/salt`), derives the auth hash and
 the MEK, and sends only the auth hash. The server compares it with an Argon2id hash. The
