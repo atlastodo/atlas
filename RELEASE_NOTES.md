@@ -1,10 +1,15 @@
-## v0.1.22
+## v0.2.0-rc.1
 
 ### Features
-- Hybrid post-quantum key exchange and signatures
+- Drop the TypeScript packages; ship the client core as release assets
+- Dart client packages for the Flutter app
+- Run the client crypto in the Rust client core
 
 ### Fixes
-- Bump curve25519-dalek to 5.1.0 and jsonwebtoken to 12 (RUSTSEC-2026-0620)
+- Lock the core-native workspace and allow atlas-bridge's licence in cargo-deny
+
+### Documentation
+- Work spec-driven: the specs lead, the code follows
 
 ### Maintenance
-- 9 dependency updates, 1 maintenance commit (CI, build, tests) ([full list](https://github.com/atlastodo/atlas/compare/v0.1.21...v0.1.22))
+- 1 maintenance commit (CI, build, tests) ([full list](https://github.com/atlastodo/atlas/compare/v0.1.22...v0.2.0-rc.1))

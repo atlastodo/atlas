@@ -2,7 +2,7 @@ name: atlas_sdk
 description: >-
   A headless Atlas client in Dart, as @atlastodo/sdk is in TypeScript: an API-token session that
   pulls the account into memory, decrypts it on this machine, and pushes what it writes.
-version: 0.1.22
+version: 0.2.0-rc.1
 publish_to: none
 repository: https://github.com/atlastodo/atlas
 
