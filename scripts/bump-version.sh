@@ -2,7 +2,7 @@
 #
 # Bump the project version across EVERY manifest in lockstep (the root package.json and every
 # workspace package.json the root `workspaces` globs match -- packages/*, so a new package is
-# picked up without editing this script -- bun.lock, and Cargo.toml/Cargo.lock), ensuring all
+# picked up without editing this script -- bun.lock, Cargo.toml/Cargo.lock and dart/*/pubspec.yaml), ensuring all
 # manifests stay synchronized with the release tag. Also regenerates nix/bun.nix from bun.lock
 # when nix is available.
 #
@@ -106,6 +106,13 @@ const workspaceManifests = JSON.parse(read("package.json"))
   .filter((f) => fs.existsSync(f) && JSON.parse(read(f)).version !== undefined);
 const packageManifests = ["package.json", ...workspaceManifests];
 const jsonFiles = [...packageManifests, "bun.lock"];
+// dart/*/pubspec.yaml: the Dart client packages (atlas_core, atlas_client, atlas_sdk).
+const dartManifests = fs.existsSync("dart")
+  ? fs
+      .readdirSync("dart")
+      .map((d) => `dart/${d}/pubspec.yaml`)
+      .filter((f) => fs.existsSync(f))
+  : [];
 const versionKey = new RegExp(`"version": "${esc(OLD)}"`, "g");
 if (OLD !== NEW) {
   for (const f of jsonFiles) edit(f, (s) => s.replace(versionKey, `"version": "${NEW}"`));
@@ -121,6 +128,9 @@ if (OLD !== NEW) {
       `$1"${NEW}"`,
     ),
   );
+  // The Dart packages' pubspec.yaml: the line-anchored top-level `version:`.
+  for (const f of dartManifests)
+    edit(f, (s) => s.replace(new RegExp(`^version: ${esc(OLD)}$`, "m"), `version: ${NEW}`));
 }
 
 // Verify by asserting every manifest now *equals* the new version, rather than grepping for
@@ -135,6 +145,7 @@ const check = (label, actual) => {
 };
 for (const f of packageManifests) check(f, JSON.parse(read(f)).version ?? "");
 check("Cargo.toml", (read("Cargo.toml").match(/^version = "(.*)"$/m) ?? [])[1] ?? "");
+for (const f of dartManifests) check(f, (read(f).match(/^version: (.*)$/m) ?? [])[1] ?? "");
 for (const [, name, ver] of read("Cargo.lock").matchAll(/name = "(atlas-[^"]+)"\nversion = "([^"]+)"/g))
   check(`Cargo.lock ${name}`, ver);
 // bun.lock is JSONC (trailing commas), so a regex rather than JSON.parse.

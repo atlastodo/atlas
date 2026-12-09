@@ -61,6 +61,9 @@ in
     ];
   };
 
+  # The Dart client packages (dart/): the Flutter app's sync client and the core's Dart binding.
+  languages.dart.enable = true;
+
   languages.javascript = {
     enable = true;
     # Node 26, matching `engines`, CI and the Docker image. Node is the runtime; Bun is the package
@@ -145,6 +148,8 @@ in
   scripts."version:bump".exec = ''bash "$DEVENV_ROOT/scripts/bump-version.sh" "$@"'';
   scripts."core:wasm".exec = ''(cd "$DEVENV_ROOT/packages/core-wasm" && bun run build)'';
   scripts."core:native".exec = ''(cd "$DEVENV_ROOT/packages/core-native" && bun run build)'';
+  # The Dart packages (dart/): format, analyze and test each against this checkout's core.
+  scripts."dart:test".exec = ''bash "$DEVENV_ROOT/dart/test.sh" "$@"'';
   scripts."db:migrate".exec = "sqlx migrate run --source migrations";
   scripts."db:reset".exec = "sqlx database reset -y --source migrations";
   # Named test:all -- a script called "test" collides with the shell builtin, so `devenv shell
@@ -158,6 +163,7 @@ in
     if [ -n "''${ANDROID_NDK_ROOT:-}" ]; then (cd packages/core-native && bun run build); fi
     (cd packages/client-core && bun run test)
     (cd packages/sdk && bun run test)
+    dart/test.sh
   '';
   # Typecheck (`bun check`), oxlint (`.oxlintrc.json`) and `bun fmt --check` cover the TypeScript
   # packages, as in CI's `Lint (TypeScript)`.
@@ -169,6 +175,7 @@ in
     bun run --filter '*' typecheck
     bunx oxlint .
     bun fmt --check
+    (cd dart && dart format --output=none --set-exit-if-changed .)
     node scripts/third-party-licenses.mjs --check
     # nix/bun.nix must match bun.lock (Dependabot's bun PRs regenerate it).
     if command -v nix >/dev/null; then

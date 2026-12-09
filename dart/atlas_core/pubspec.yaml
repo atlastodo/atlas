@@ -1,0 +1,17 @@
+name: atlas_core
+description: >-
+  The Atlas client core (crates/atlas-bridge) from Dart: one JSON call surface over dart:ffi on
+  Android, iOS and desktop, and over the WebAssembly build on the web.
+version: 0.1.22
+publish_to: none
+repository: https://github.com/atlastodo/atlas
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  ffi: ^2.1.4
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.26.0

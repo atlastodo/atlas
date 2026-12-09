@@ -49,6 +49,7 @@ jobs:
       nix: ${{ steps.filter.outputs.nix }}
       lint_ts: ${{ steps.filter.outputs.lint_ts }}
       test_ts: ${{ steps.filter.outputs.test_ts }}
+      test_dart: ${{ steps.filter.outputs.test_dart }}
       deps: ${{ steps.filter.outputs.deps }}
     steps:
       - id: filter
@@ -62,7 +63,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          set_all() { for k in rust nix lint_ts test_ts deps; do echo "$k=$1" >>"$GITHUB_OUTPUT"; done; }
+          set_all() { for k in rust nix lint_ts test_ts test_dart deps; do echo "$k=$1" >>"$GITHUB_OUTPUT"; done; }
           case "$EVENT" in
             schedule)
               set_all false
@@ -101,6 +102,8 @@ jobs:
             echo "lint_ts=$(lints)"
             # The core the packages run on: crates/atlas-bridge over atlas-client.
             echo "test_ts=$(has "$shared|^crates/atlas-(bridge|client|core)/|^Cargo\.lock$|^rust-toolchain\.toml$|^scripts/(build|pack|smoke)-core-packages?\.")"
+            # The Dart packages, on the same core.
+            echo "test_dart=$(has "^dart/|^test-vectors/|^crates/atlas-(bridge|client|core)/|^Cargo\.lock$|^rust-toolchain\.toml$|$ci")"
             echo "deps=$(has "$deps")"
           } >>"$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
@@ -310,6 +313,28 @@ jobs:
         run: |
           scripts/pack-core-packages.sh "$RUNNER_TEMP/packages"
           scripts/smoke-core-packages.sh "$RUNNER_TEMP/packages"
+
+  # The Dart client packages (dart/: atlas_core, atlas_client, atlas_sdk), each formatted, analyzed
+  # and tested against the core built from this checkout (dart/test.sh). atlas_sdk's end-to-end
+  # test needs a running server and skips here.
+  test-dart:
+    name: Test (Dart)
+    needs: changes
+    if: ${{ needs.changes.outputs.test_dart == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        with:
+          sdk: "3.14.1"
+      - run: dart/test.sh
 
   # The audits surface advisories without blocking: they often sit in un-updatable transitive
   # deps. Fixable ones go in `overrides` (JS) or a dependency bump, never an ignore list.
