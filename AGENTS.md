@@ -6,6 +6,12 @@
 - Also ask questions about the proposed solution before implementing — don't assume intent.
 - Never mention Claude, Claude Code or any other AI in commits, pull requests, tags or release notes: no `Co-Authored-By` trailers, session links or "Generated with" footers.
 
+
+## Spec-driven development (standing instruction)
+
+- This project is **spec-driven**: the specs are the source of truth, and the code is adapted to them, always. Here they are `docs/architecture.md` (the protocol, sync, crypto and app-definition rules), the app manifests in `manifests/` and the fixtures in `test-vectors/` that pin them; the app's behaviour is specified in atlastodo/atlas-todo (`apps/flutter/spec/`).
+- Every change starts in the spec: write or update the rule (and its fixture) first, then change the Rust and Dart code and tests to match. A behaviour that is not in a spec is not done until it is.
+- When code and spec disagree, the spec wins: fix the code. If the spec itself looks wrong, raise it with the user and change the spec first, never the code alone.
 ## Dev environment
 
 - This is Atlas core (`atlastodo/atlas`): the server, the Rust client crates, the client core the apps load (`crates/atlas-bridge`, shipped as release assets) and the Dart client packages (`dart/`). The apps live in their own repositories, with their own devenv, CI and releases, and app work happens there: the todo app (the Flutter app, the landing site, the `atlas-todo` CLI) in `atlastodo/atlas-todo`, Atlas Journal (and the `atlas-journal` CLI) in `atlastodo/atlas-journal`, Atlas Vault (the `atlas-vault` CLI and `secretspec-provider-atlas`) in `atlastodo/atlas-vault`. (Journal and vault stay on the 0.1.x npm packages, `@atlastodo/client-core` and `@atlastodo/sdk`, which 0.2 no longer builds.)
