@@ -118,7 +118,12 @@ dependencies:
       ref: vX.Y.Z
 ```
 
-and fetches the core archives of the same release at build time
+and on nothing else of core: `atlas_client` re-exports what a host app needs of `atlas_core`
+(`coreReady`, to call before any other client code, and `CoreError`). Don't add `atlas_core` as a
+dependency of the app: `atlas_client` reaches it by a relative path, which pub resolves to the
+tag's commit, so a second `ref: vX.Y.Z` for it is a different source and resolution fails.
+
+The app also fetches the core archives of the same release at build time
 (`https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlas-core-X.Y.Z-<target>.tar.gz`,
 checked against the release's `SHA256SUMS.txt`): the Android `jniLibs/` into the app's
 `android/app/src/main/jniLibs/`, the Linux library next to the executable (`lib/`, where
