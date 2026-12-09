@@ -44,7 +44,7 @@ jobs:
   # release notes.
   prepare:
     name: Prepare
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # The `release` environment only v* tags may use: its protection rules gate every release.
     environment: release
     outputs:
@@ -111,7 +111,7 @@ jobs:
   core:
     name: Core binaries
     needs: [ci, prepare]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     env:
@@ -149,7 +149,7 @@ jobs:
   publish:
     name: GitHub Release
     needs: [prepare, docker, core]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       # Build provenance attestations for the release files.
