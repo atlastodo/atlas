@@ -1,4 +1,4 @@
-//! A signed-in account held in memory (`TokenSession.connect` in `packages/sdk`): an API-token
+//! A signed-in account held in memory (as `TokenSession.connect` in `dart/atlas_sdk`): an API-token
 //! session, the keys the token carries, the store and its sync.
 
 use std::path::PathBuf;

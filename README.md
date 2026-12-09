@@ -31,9 +31,10 @@ its [self-hosting guide](https://github.com/atlastodo/atlas-todo/blob/main/docs/
   passkeys and the admin API, shipped as the `ghcr.io/atlastodo/atlas` image and as a NixOS
   module. It serves no app of its own: an app's web build is served by pointing `STATIC_DIR` at
   it, which the Atlas Todo image does.
-- **The client core**, in TypeScript (`@atlastodo/client-core` and `@atlastodo/sdk` on npm and
-  on each release) and in Rust (`crates/atlas-client`): the local store, sync client, end-to-end
-  encryption, app definitions and API-token sessions, kept in agreement by shared test vectors.
+- **The client core**, in Rust (`crates/atlas-client`): the sync protocol, end-to-end
+  encryption, app definitions and API-token sessions. The apps load it through
+  `crates/atlas-bridge`, attached to each release for Android, Linux and the web, and reach it
+  from Dart through the packages in `dart/` (`atlas_core`, `atlas_client`, `atlas_sdk`).
   It is app-agnostic: each app's rules and command line live in the app's repository, on this
   core (Atlas Todo's `atlas-todo` CLI, Atlas Journal's `atlas-journal`, Atlas Vault's
   `atlas-vault` and its SecretSpec provider). See [docs/integrations.md](./docs/integrations.md).
@@ -44,7 +45,7 @@ its [self-hosting guide](https://github.com/atlastodo/atlas-todo/blob/main/docs/
 flowchart TB
   apps["Atlas Todo apps<br/>(atlastodo/atlas-todo)"]
   cli["the apps' CLIs<br/>(atlas-todo, atlas-journal, atlas-vault)"]
-  core["packages/client-core<br/>local store (SQLite / IndexedDB), sync client, E2EE"]
+  core["dart/atlas_client<br/>sync client, on crates/atlas-bridge (E2EE)"]
   rclient["crates/atlas-client<br/>Rust client core"]
   server["crates/atlas-server (Axum)"]
   atlascore["crates/atlas-core<br/>pure Rust: HLC and op types"]
@@ -130,7 +131,7 @@ devenv up              # start PostgreSQL (in its own terminal)
 db:migrate
 dev                    # the server with live reload (STATIC_DIR=<dir> also serves a web app)
 test:all               # all test suites
-lint                   # rustfmt, clippy and TypeScript checks
+lint                   # rustfmt, clippy and dart format checks
 ```
 
 [CONTRIBUTING.md](./CONTRIBUTING.md) covers the setup (including one without Nix), the test runners,
@@ -158,12 +159,12 @@ There is no telemetry, analytics or crash reporting: the server talks to nothing
 ```
 crates/atlas-core     Rust: HLC and op log types (pure, no I/O)
 crates/atlas-server   Rust: Axum HTTP + WebSocket API over PostgreSQL (sqlx)
-crates/atlas-client   Rust: headless client (E2EE, sync, app definitions) at parity with the TS core
+crates/atlas-client   Rust: client core (E2EE, sync, app definitions)
+crates/atlas-bridge   Rust: the client core as a C ABI and WebAssembly, which the apps load
 migrations/           sqlx migrations, the source of truth for the schema
-packages/client-core  TS: local store, sync client, E2EE
-packages/sdk          TS: headless client for integrations, signed in with an API token
+dart/                 Dart: atlas_core (the bridge binding), atlas_client (sync client), atlas_sdk
 manifests/            JSON app manifests (entity kinds, plaintext fields), bundled by server and clients
-test-vectors/         JSON fixtures shared by the Rust and TypeScript tests
+test-vectors/         JSON fixtures shared by the Rust and Dart tests
 docker/               Dockerfile and the compose stack (included by compose.yaml)
 nix/                  Nix packages, the NixOS server module and its VM test
 docs/                 Self-hosting, architecture, integration and release guides

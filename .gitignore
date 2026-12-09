@@ -13,25 +13,12 @@ devenv.local.yaml
 /target
 **/*.rs.bk
 
-# Node / Bun
-node_modules/
 dist/
-dist-packages/
-# A core package's pack output (scripts/build-core-package.mjs): its tarball, the fixtures copied
-# from test-vectors/ and the copied licence. dist/ is covered above.
-atlastodo-*.tgz
-/packages/*/test-vectors/
-/packages/*/LICENSE
-# packages/core-wasm build output (bun run build)
-/packages/core-wasm/pkg/
-# packages/core-native build output (bun run build)
-/packages/core-native/android/
-/packages/core-native/linux/
+# The client core's release archives (scripts/build-core-binaries.sh)
+/dist-core/
 # nix build outputs
 result
 result-*
-*.tsbuildinfo
-bun.lockb.tmp
 
 
 # Env / secrets

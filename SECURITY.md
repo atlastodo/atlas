@@ -60,9 +60,9 @@ released between the rename and the split with `atlastodo/atlas`. Each release a
 
 - The server (`crates/atlas-server`): authentication and sessions, key distribution, sync,
   attachments and the admin API.
-- The client core: local stores, the sync client and the encryption (`packages/client-core`,
-  `crates/atlas-client`).
-- The apps (`apps/mobile`, `apps/electron` in
+- The client core: local stores, the sync client and the encryption (`crates/atlas-client`,
+  `crates/atlas-bridge`, `dart/`).
+- The apps (the Flutter app in
   [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo)): report them there, or here if
   you are not sure which side a problem is on.
 - The container image and compose setup (`docker/`, `compose.yaml`).

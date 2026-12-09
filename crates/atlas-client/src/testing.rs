@@ -1,4 +1,4 @@
-//! A stand-in for the server's sync surface, like `FakeServer` in `packages/sdk/src/testing.ts`:
+//! A stand-in for the server's sync surface, as the 0.1 TypeScript SDK's `FakeServer` was:
 //! one account's op log, kept as the opaque wire ops the clients push (ciphertext).
 //!
 //! The token is for todo unless made with [`FakeServer::with_apps`]. Sync requests are scoped as

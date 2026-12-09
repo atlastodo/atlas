@@ -1,22 +1,24 @@
 # Releasing Atlas core
 
-A core release carries the server image and the core JS packages (`@atlastodo/client-core`,
-`@atlastodo/sdk`). The apps are released from their own repositories: the todo app (Android,
+A core release carries the server image and the client core the apps load
+(`atlas-core-X.Y.Z-{android,linux-x86_64,web}.tar.gz`); the Dart packages (`dart/`) are consumed as
+git dependencies at the tag. The apps are released from their own repositories: the todo app (Android,
 desktop, the web app tarball and the `atlas-todo` CLI) from
 [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), the `atlas-journal` CLI from
 [atlastodo/atlas-journal](https://github.com/atlastodo/atlas-journal), the `atlas-vault` CLI and
 `secretspec-provider-atlas` from [atlastodo/atlas-vault](https://github.com/atlastodo/atlas-vault);
-each builds on a core release (its npm packages and its `atlas-client` crate by tag). The server
+each builds on a core release (its core archives, Dart packages or `atlas-client` crate, by tag). The server
 image serves a pinned release of the todo web build (see [Pinning the web app](#pinning-the-web-app)).
 Up to 0.1.15 a core release also carried the `atlas` CLI, the SecretSpec provider and
-`@atlastodo/shared`.
+`@atlastodo/shared`, and up to 0.1.x the npm packages `@atlastodo/client-core` and `@atlastodo/sdk`
+(which Atlas Journal and Atlas Vault still use at 0.1.x).
 
 ## Versioning
 
-Versions are lockstep across every manifest: the root `package.json`, each `packages/*`
-`package.json`, `bun.lock`, `Cargo.toml` and `Cargo.lock`. Never hand-edit one. Run
+Versions are lockstep across every manifest: `Cargo.toml`, our crates in `Cargo.lock` and each
+`dart/*/pubspec.yaml`. Never hand-edit one. Run
 `version:bump <x.y.z|x.y.z-rc.N|patch|minor|major>` in `devenv shell` (`scripts/bump-version.sh`):
-it rewrites them all, verifies they agree, regenerates `nix/bun.nix` and, when the version
+it rewrites them all, verifies they agree and, when the version
 changes, `RELEASE_NOTES.md` (`--no-notes` skips that). Re-running it with the current version only
 verifies. Only `X.Y.Z` and `X.Y.Z-rc.N` are accepted, and `patch|minor|major` need a stable
 current version.
@@ -51,7 +53,7 @@ pushes are skipped. There is no dev server; hosted instances stay on stable rele
 A `v*` tag runs `.github/workflows/release.yml`:
 
 - **CI**: the full lint and test suite (`ci.yml`).
-- **Prepare**: checks that the tag equals the `package.json` version and takes the `## vX.Y.Z`
+- **Prepare**: checks that the tag equals Cargo.toml's version and takes the `## vX.Y.Z`
   section of `RELEASE_NOTES.md` as the release notes. It runs in the `release` environment, so
   that environment's protection rules gate the release.
 - **Docker** (`docker.yml`, shared with `dev-image.yml`): the third-party notices, then the server
@@ -61,28 +63,20 @@ A `v*` tag runs `.github/workflows/release.yml`:
   tags `X.Y.Z`, `X.Y` and `latest`, an SBOM, BuildKit provenance and a GitHub build provenance
   attestation. The image is the server alone; the todo app's repository publishes
   `ghcr.io/atlastodo/atlas-todo` on top of it, pinned to a core release.
-- **Core packages**: `scripts/pack-core-packages.sh` builds the two packages (Bun-bundled ESM in
-  `dist/`, tsc declarations, the test vectors they ship) and packs them with `bun pm pack` as
-  `atlastodo-client-core-X.Y.Z.tgz` and `atlastodo-sdk-X.Y.Z.tgz`.
-  Never `npm pack`: only Bun rewrites the `workspace:*` dependencies between them to the release
-  version.
-- **GitHub Release**: creates the release, or updates it on a re-run, with the package tarballs, `THIRD_PARTY_NOTICES.txt` and `SHA256SUMS.txt`, and a build provenance
-  attestation for the binaries and the packages (`gh attestation verify <file> --repo atlastodo/atlas`).
-- **npm publish**: after the GitHub Release, publishes the same tarballs to npm in dependency
-  order, with trusted publishing when the `NPM_TRUSTED_PUBLISHING` variable is `true`, else with
-  the `NPM_TOKEN` secret; neither set skips it. A version already on npm is skipped, and a refused
-  publish never holds back the release: re-run that job once fixed. Provenance is attached from a
-  public repository only, and needs each package's `repository.url` to name the repository the
-  release runs in.
+- **Core binaries**: `scripts/build-core-binaries.sh` builds `crates/atlas-bridge` and packs it as
+  `atlas-core-X.Y.Z-android.tar.gz` (`jniLibs/<abi>/libatlas_bridge.so` for arm64-v8a, armeabi-v7a
+  and x86_64), `atlas-core-X.Y.Z-linux-x86_64.tar.gz` (`libatlas_bridge.so`) and
+  `atlas-core-X.Y.Z-web.tar.gz` (`atlas_bridge.js`, the wasm-bindgen glue, and
+  `atlas_bridge_bg.wasm`), each with the licence.
+- **GitHub Release**: creates the release, or updates it on a re-run, with the core archives, `THIRD_PARTY_NOTICES.txt` and `SHA256SUMS.txt`, and a build provenance
+  attestation for the core archives (`gh attestation verify <file> --repo atlastodo/atlas`).
 
 A tag that contains `-` (`v0.1.4-rc.1`) is a prerelease: the GitHub Release is marked prerelease
-and never "latest", the image gets only `0.1.4-rc.1` (never `latest`), and npm
-gets the `next` dist-tag.
+and never "latest", and the image gets only `0.1.4-rc.1` (never `latest`).
 
 **Third-party notices**: `scripts/third-party-licenses.mjs` lists the licences of the Rust crates
-the server ships and of the core packages' JS dependencies. The image carries it as
-`/usr/share/doc/atlas/THIRD_PARTY_NOTICES.txt` and the release attaches it. `lint` and CI
-fail when a shipped JS package has a licence outside the allow-list.
+the server ships. The image carries it as `/usr/share/doc/atlas/THIRD_PARTY_NOTICES.txt` and the
+release attaches it; `deny.toml` (cargo-deny) gates which licences those crates may have.
 
 **GHCR visibility**: the first push to GHCR creates the package as private, so `docker pull` needs
 a login until it is made public (Package settings → Danger Zone → Change visibility). That cannot
@@ -98,59 +92,39 @@ Set these under Settings → Secrets and variables → Actions. `GITHUB_TOKEN` i
 automatically and is used for GHCR and the release. A ruleset keeps `v*` tags from being moved or
 deleted, and the `release` environment is limited to `v*` tags.
 
-| Secret      | Required | What it is                                                                                                                |
-| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `NPM_TOKEN` | no       | a granular npm publish token for the `@atlastodo` scope that bypasses 2FA; unused when `NPM_TRUSTED_PUBLISHING` is `true` |
-
-| Variable                 | Default | What it does                                                                                |
-| ------------------------ | ------- | ------------------------------------------------------------------------------------------- |
-| `NPM_TRUSTED_PUBLISHING` | unset   | `true`: publish the core packages with npm trusted publishing (OIDC) instead of `NPM_TOKEN` |
+Core needs no secret or variable of its own.
 
 The app's signing and store secrets (`ANDROID_*`, `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`) and
-variables (`ATLAS_APP_ID`, `ATLAS_EAS_PROJECT_ID`, `PLAY_STORE_TRACK`,
-`PLAY_STORE_PRERELEASE_TRACK`, `EXPO_PUBLIC_API_URL`) belong to atlastodo/atlas-todo; core no
+variables (`PLAY_STORE_TRACK`, `PLAY_STORE_PRERELEASE_TRACK`, …) belong to atlastodo/atlas-todo; core no
 longer reads them.
 
 ## The apps
 
 Core pins nothing of the apps and builds none of them. Each app pins a core release (its
-`@atlastodo/*` packages, the `atlas-client` git tag and, for the todo app, the base of its image)
+core archives and Dart packages, the `atlas-client` git tag and, for the todo app, the base of its
+image)
 and moves it with its `deps:update`; a core release reaches an app through that.
 
-## Pinning the core packages by release URL
+## Using the core from an app
 
-Until a release has published the core packages to npm (or for a version npm lacks), another
-repository pins them to a release's tarballs instead. The SDK depends on client-core at the exact
-release version, which npm cannot resolve yet, so client-core is pinned through `overrides` as
-well:
+A Flutter app depends on the Dart packages by git tag:
 
-```json
-{
-  "dependencies": {
-    "@atlastodo/client-core": "https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlastodo-client-core-X.Y.Z.tgz",
-    "@atlastodo/sdk": "https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlastodo-sdk-X.Y.Z.tgz"
-  },
-  "overrides": {
-    "@atlastodo/client-core": "https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlastodo-client-core-X.Y.Z.tgz"
-  }
-}
+```yaml
+dependencies:
+  atlas_client:
+    git:
+      url: https://github.com/atlastodo/atlas
+      path: dart/atlas_client
+      ref: vX.Y.Z
 ```
 
-The lockfile records each tarball's integrity hash, so a re-uploaded asset fails the install
-instead of slipping in. Once the packages are on npm, replace both blocks with plain versions
-(`"@atlastodo/sdk": "X.Y.Z"`) and drop the overrides.
-
-A consumer imports the built `dist/` (ESM, declarations for `moduleResolution` `bundler`, `node16`
-and `nodenext`) and can assert the shipped fixtures, e.g.
-`require("@atlastodo/client-core/test-vectors/password_kdf_vectors.json")`. Inside this repository
-the packages are used unbuilt: their `exports` lead with an `@atlastodo/source` condition (their
-`src/`), which the packages' typechecks and `bun test` (`--conditions`) follow. `scripts/smoke-core-packages.sh`
-(in CI's Test (TypeScript)) installs the packed tarballs into a scratch project as a consumer would
-and checks them; locally, `packages:pack` writes them to `dist-packages/`.
+and fetches the core archives of the same release at build time
+(`https://github.com/atlastodo/atlas/releases/download/vX.Y.Z/atlas-core-X.Y.Z-<target>.tar.gz`,
+checked against the release's `SHA256SUMS.txt`): the Android `jniLibs/` into the app's
+`android/app/src/main/jniLibs/`, the Linux library next to the executable (`lib/`, where
+`atlas_core` looks for it), the web build under `web/core/` with `index.html` loading it.
 
 ## Releasing from a fork
 
 The image goes to `ghcr.io/<your account>/<repo>` and the release to your repository without any
-setting. Leave `NPM_TOKEN` and `NPM_TRUSTED_PUBLISHING` unset unless you
-publish under your own names; the packages' `repository.url` must name your repository for npm
-provenance.
+setting.

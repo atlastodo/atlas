@@ -143,6 +143,17 @@ for app in apps/*/; do
   with_release_age bash -c 'cd "$1" && CI=1 EXPO_OFFLINE=1 bunx expo install --fix' _ "$app"
 done
 
+# Each Dart app's pub dependencies (an app commits pubspec.lock; the libraries in dart/ don't).
+while read -r lock; do
+  dir="$(dirname "$lock")"
+  step "Dart packages in $dir"
+  if grep -qE '^\s+sdk: flutter' "$dir/pubspec.yaml"; then
+    (cd "$dir" && flutter pub upgrade)
+  else
+    (cd "$dir" && dart pub upgrade)
+  fi
+done < <(git ls-files '*pubspec.lock')
+
 if [[ -f Cargo.lock ]]; then
   step "Cargo.lock"
   cargo update

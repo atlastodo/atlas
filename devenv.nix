@@ -28,7 +28,8 @@ in
   #
   # Provides every tool needed to build and test core reproducibly:
   #   - Rust (atlas-core, atlas-server, atlas-client)
-  #   - Node + Bun (packages/{client-core,shared,sdk})
+  #   - Dart (dart/: the client packages the Flutter app builds on)
+  #   - Node (the release scripts)
   #   - PostgreSQL (server database, run as a devenv service)
   #   - assorted quality/tooling
   #
@@ -51,9 +52,8 @@ in
     version = (lib.importTOML ./rust-toolchain.toml).toolchain.channel;
     # rust-src lets rust-analyzer/RustRover resolve the stdlib.
     components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "rust-src" ];
-    # The client core (crates/atlas-bridge) also builds to WebAssembly for packages/core-wasm, and,
-    # with the opt-in Android SDK (`{ android.enable = true; }` in devenv.local.nix), for the
-    # Android ABIs of packages/core-native.
+    # The client core (crates/atlas-bridge) also builds to WebAssembly (`core:build`), and, with the
+    # opt-in Android SDK (`{ android.enable = true; }` in devenv.local.nix), for the Android ABIs.
     targets = [ "wasm32-unknown-unknown" ] ++ lib.optionals config.android.enable [
       "aarch64-linux-android"
       "armv7-linux-androideabi"
@@ -64,12 +64,10 @@ in
   # The Dart client packages (dart/): the Flutter app's sync client and the core's Dart binding.
   languages.dart.enable = true;
 
+  # Node runs the release scripts (scripts/*.mjs, bump-version.sh): plain Node, no packages.
   languages.javascript = {
     enable = true;
-    # Node 26, matching `engines`, CI and the Docker image. Node is the runtime; Bun is the package
-    # manager + task runner.
     package = pkgs.nodejs_26;
-    bun.enable = true;
   };
 
   # --- Services --------------------------------------------------------------
@@ -111,13 +109,13 @@ in
     pkg-config
     # Container tooling
     docker-compose
-    # packages/core-wasm: the bindings generator at the wasm-bindgen crate's version (Cargo.lock),
+    # The core's web build: the bindings generator at the wasm-bindgen crate's version (Cargo.lock),
     # wasm-opt, and the linker the wasm32 target uses.
     wasm-bindgen-cli_0_2_130
     binaryen
     lld
   ] ++ lib.optionals config.android.enable [
-    # packages/core-native: the core per Android ABI.
+    # The core per Android ABI.
     cargo-ndk
   ];
 
@@ -146,8 +144,9 @@ in
   # rule). `version:bump 0.13.4` sets an explicit version; `version:bump patch|minor|major` steps it.
   # Then commit `chore(release): vX.Y.Z` and tag `vX.Y.Z` to release.
   scripts."version:bump".exec = ''bash "$DEVENV_ROOT/scripts/bump-version.sh" "$@"'';
-  scripts."core:wasm".exec = ''(cd "$DEVENV_ROOT/packages/core-wasm" && bun run build)'';
-  scripts."core:native".exec = ''(cd "$DEVENV_ROOT/packages/core-native" && bun run build)'';
+  # The client core the apps load, as the release's atlas-core-X.Y.Z-*.tar.gz in dist-core/
+  # (`core:build <dir> [android] [linux] [web]`; Android needs `{ android.enable = true; }`).
+  scripts."core:build".exec = ''bash "$DEVENV_ROOT/scripts/build-core-binaries.sh" "$@"'';
   # The Dart packages (dart/): format, analyze and test each against this checkout's core.
   scripts."dart:test".exec = ''bash "$DEVENV_ROOT/dart/test.sh" "$@"'';
   scripts."db:migrate".exec = "sqlx migrate run --source migrations";
@@ -158,58 +157,26 @@ in
   scripts."test:all".exec = ''
     set -euo pipefail
     cargo nextest run --workspace
-    # Each package's `test` script (`bun test`), as in CI.
-    (cd packages/core-wasm && bun run build)
-    if [ -n "''${ANDROID_NDK_ROOT:-}" ]; then (cd packages/core-native && bun run build); fi
-    (cd packages/client-core && bun run test)
-    (cd packages/sdk && bun run test)
     dart/test.sh
   '';
-  # Typecheck (`bun check`), oxlint (`.oxlintrc.json`) and `bun fmt --check` cover the TypeScript
-  # packages, as in CI's `Lint (TypeScript)`.
+  # rustfmt and clippy (CI's `Lint (Rust)`), dart format (CI's `Test (Dart)` checks it too) and the
+  # devenv.lock check (CI's `Lint`).
   # One command per line: under `set -e` a failure on the left of `&&` would not stop the script.
   scripts.lint.exec = ''
     set -euo pipefail
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --no-deps -- -D warnings
-    bun run --filter '*' typecheck
-    bunx oxlint .
-    bun fmt --check
     (cd dart && dart format --output=none --set-exit-if-changed .)
-    node scripts/third-party-licenses.mjs --check
-    # nix/bun.nix must match bun.lock (Dependabot's bun PRs regenerate it).
-    if command -v nix >/dev/null; then
-      fresh="$(mktemp)"
-      nix run --inputs-from . bun2nix -- -c ../ -o "$fresh"
-      cmp -s "$fresh" nix/bun.nix || { rm -f "$fresh"; echo "nix/bun.nix is stale: run nix:bun-lock" >&2; exit 1; }
-      rm -f "$fresh"
-    fi
     # devenv.yaml follows the flake's nixpkgs and rust-overlay; devenv.lock holds a copy of them.
     node scripts/check-devenv-lock.mjs
   '';
   scripts.fmt.exec = ''
     cargo fmt --all
-    bun fmt
+    (cd "$DEVENV_ROOT/dart" && dart format .)
   '';
-  # Regenerate nix/bun.nix (the npm dependency set bun2nix reads) from bun.lock, with the bun2nix
-  # version the flake locks. Run after every change to bun.lock; `lint` checks it.
-  scripts."nix:bun-lock".exec = ''
-    set -euo pipefail
-    cd "$DEVENV_ROOT"
-    nix run --inputs-from . bun2nix -- -c ../ -o nix/bun.nix
-  '';
-  # Refresh everything Dependabot cannot update (the devenv and flake locks, the Bun pins, the whole
-  # bun.lock and Cargo.lock, the app web pins, nix/bun.nix): scripts/update-deps.sh, which
+  # Refresh everything Dependabot cannot update (the devenv and flake locks, Cargo.lock): scripts/update-deps.sh, which
   # .github/workflows/deps-refresh.yml runs weekly.
   scripts."deps:update".exec = ''bash "$DEVENV_ROOT/scripts/update-deps.sh" "$@"'';
-
-  # The core packages' npm tarballs (atlastodo-<pkg>-X.Y.Z.tgz) in dist-packages/, as the release
-  # attaches them; `packages:pack <dir>` writes them elsewhere.
-  scripts."packages:pack".exec = ''
-    set -euo pipefail
-    cd "$DEVENV_ROOT"
-    scripts/pack-core-packages.sh "$@"
-  '';
 
   enterShell = ''
     if [ -n "''${DEVENV_PROFILE:-}" ]; then

@@ -1,120 +1,17 @@
 #!/usr/bin/env node
-// The third-party code Atlas core ships, and its licences.
+// The third-party notices of what a release ships: the server's Rust crates (`cargo metadata`,
+// the normal-dependency closure of atlas-server), grouped by identical licence text, as
+// THIRD_PARTY_NOTICES.txt in the server image and on the GitHub Release. cargo-deny (deny.toml)
+// gates which licences those crates may have.
 //
-// The JavaScript side is every package reachable through `dependencies` (and installed peer and
-// optional dependencies) from the core packages (core-wasm, core-native, client-core, sdk). Dev dependencies
-// (build tools, tests) are not shipped or listed. The apps keep their own notices, in their
-// releases and images (the todo app's image adds its web app's notices on top of this one). The
-// Rust side is the normal (non-dev, non-build) dependency closure of atlas-server for Linux, from
-// `cargo metadata` (the apps' CLIs ship their own notices, from their repositories).
+//   node scripts/third-party-licenses.mjs --notices FILE
 //
-// Usage:
-//   node scripts/third-party-licenses.mjs --check          # fail on a JS licence outside ALLOW
-//   node scripts/third-party-licenses.mjs --notices FILE   # write the notices file (JS + Rust)
-//   node scripts/third-party-licenses.mjs --notices FILE --no-rust
-//
-// Run `bun install` first (and have cargo on PATH for the Rust part). `--check` mirrors deny.toml's
-// allow-list, plus the licences only JS packages use; a new licence fails it for a human to review.
+// Needs cargo on PATH. Plain Node, no dependencies.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const WORKSPACES = [
-  "packages/core-wasm",
-  "packages/core-native",
-  "packages/client-core",
-  "packages/sdk",
-];
-
-// deny.toml's list, and the permissive licences the shipped JS tree adds (each checked by hand).
-const ALLOW = new Set([
-  "MIT",
-  "Apache-2.0",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
-  "ISC",
-  "Unicode-3.0",
-  "Zlib",
-  "CDLA-Permissive-2.0",
-  "0BSD",
-  "BlueOak-1.0.0",
-  "Unlicense",
-  "CC0-1.0",
-  "Python-2.0",
-  "MIT-0",
-  // Weak copyleft, compatible with AGPL (MPL 2.0 section 3.3); also in deny.toml, for webauthn-rs.
-  "MPL-2.0",
-  // Browser-support data, not code: caniuse-lite, through browserslist.
-  "CC-BY-4.0",
-]);
-
-/** The licence of a package.json: SPDX `license`, an object, or the legacy `licenses` array. */
-function licenseOf(pkg) {
-  const l = pkg.license ?? pkg.licenses;
-  if (typeof l === "string") return l;
-  if (Array.isArray(l)) return l.map((x) => (typeof x === "string" ? x : x?.type)).join(" OR ");
-  if (l && typeof l === "object") return l.type ?? "UNKNOWN";
-  return "UNKNOWN";
-}
-
-/** Whether an SPDX expression is satisfiable with allowed licences (OR picks one; AND needs all). */
-export function allowed(expr) {
-  const clean = expr.replace(/[()]/g, " ").trim();
-  return clean.split(/\s+OR\s+/i).some((alt) =>
-    alt
-      .split(/\s+AND\s+/i)
-      .map((s) => s.trim())
-      .every((id) => ALLOW.has(id)),
-  );
-}
-
-/** Node's lookup: `<dir>/node_modules/<name>`, then each parent's. Bun's isolated layout resolves too. */
-function resolveDep(fromDir, name) {
-  let dir = fromDir;
-  for (;;) {
-    const candidate = path.join(dir, "node_modules", name, "package.json");
-    if (fs.existsSync(candidate)) return path.dirname(fs.realpathSync(candidate));
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-}
-
-function jsPackages() {
-  const seen = new Map(); // realpath -> entry
-  const workspaceDirs = new Set(
-    WORKSPACES.map((w) => path.join(ROOT, w))
-      .filter((d) => fs.existsSync(path.join(d, "package.json")))
-      .map((d) => fs.realpathSync(d)),
-  );
-  const queue = [...workspaceDirs];
-  while (queue.length) {
-    const dir = queue.shift();
-    if (seen.has(dir)) continue;
-    const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
-    seen.set(dir, {
-      name: pkg.name,
-      version: pkg.version,
-      license: licenseOf(pkg),
-      dir,
-      own: workspaceDirs.has(dir),
-    });
-    const deps = {
-      ...pkg.dependencies,
-      ...pkg.optionalDependencies,
-      ...pkg.peerDependencies,
-    };
-    for (const name of Object.keys(deps)) {
-      const found = resolveDep(dir, name);
-      // An optional or peer dependency that isn't installed isn't shipped either.
-      if (found && !seen.has(found)) queue.push(found);
-    }
-  }
-  return [...seen.values()]
-    .filter((p) => !p.own)
-    .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
-}
 
 function rustPackages() {
   const meta = JSON.parse(
@@ -174,7 +71,7 @@ function licenseTexts(dir) {
     .map((f) => fs.readFileSync(path.join(dir, f), "utf8").trim());
 }
 
-function writeNotices(file, withRust) {
+function writeNotices(file) {
   const out = [
     "Atlas third-party notices",
     "",
@@ -199,30 +96,16 @@ function writeNotices(file, withRust) {
       out.push(...names, "", text, "", "-".repeat(78), "");
     }
   };
-  section("JavaScript packages (the core packages' dependencies)", jsPackages());
-  if (withRust) section("Rust crates (the server)", rustPackages());
+  section("Rust crates (the server)", rustPackages());
   fs.writeFileSync(file, out.join("\n"));
   console.log(`Wrote ${file} (${(fs.statSync(file).size / 1024).toFixed(0)} KiB)`);
 }
 
 if (import.meta.main ?? process.argv[1] === import.meta.filename) {
-  const args = process.argv.slice(2);
-  if (args.includes("--check")) {
-    const bad = jsPackages().filter((p) => !allowed(p.license));
-    for (const p of bad) console.error(`${p.name}@${p.version}: ${p.license}`);
-    if (bad.length) {
-      console.error(
-        `\n${bad.length} shipped JS package(s) with a licence outside the allow-list in scripts/third-party-licenses.mjs. ` +
-          "Review each; add a licence to ALLOW only if it is compatible with AGPL-3.0-only.",
-      );
-      process.exit(1);
-    }
-    console.log("Every shipped JS package has an allowed licence.");
-  }
-  const at = args.indexOf("--notices");
-  if (at >= 0) writeNotices(args[at + 1], !args.includes("--no-rust"));
-  if (!args.includes("--check") && at < 0) {
-    console.error("usage: third-party-licenses.mjs [--check] [--notices FILE [--no-rust]]");
+  const at = process.argv.indexOf("--notices");
+  if (at < 0 || !process.argv[at + 1]) {
+    console.error("usage: third-party-licenses.mjs --notices FILE");
     process.exit(2);
   }
+  writeNotices(process.argv[at + 1]);
 }

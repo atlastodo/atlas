@@ -1,5 +1,5 @@
-//! End-to-end encryption, byte for byte with `packages/client-core/src/crypto`. Every format here
-//! is pinned by a fixture in `test-vectors/` that the TypeScript tests assert as well.
+//! End-to-end encryption. Every format here is pinned by a fixture in `test-vectors/`, which the
+//! Dart tests assert as well (and the 0.1 TypeScript client core did, byte for byte).
 
 mod api_token;
 mod bip39;
