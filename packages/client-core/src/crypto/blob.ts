@@ -18,8 +18,8 @@
  * missing magic: still read, never written.
  */
 
-import { gcm } from "@noble/ciphers/aes.js";
-import { randomBytes, utf8ToBytes } from "./utils";
+import { b64, coreCall, unb64 } from "../core";
+import { utf8ToBytes } from "./utils";
 
 /** Verification failed (address, chunk, truncation or plain-sha mismatch): the bytes must never be trusted. */
 export class BlobIntegrityError extends Error {
@@ -39,37 +39,18 @@ const MAX_CHUNK_SIZE = 4 * 1024 * 1024;
 const LEGACY_IV_LENGTH = 12;
 
 export function sealedBlobSize(plainSize: number, chunkSize: number = BLOB_CHUNK_SIZE): number {
-  const chunks = Math.max(1, Math.ceil(plainSize / chunkSize));
-  return BLOB_HEADER_LENGTH + plainSize + chunks * BLOB_TAG_LENGTH;
+  return coreCall("sealedBlobSize", { plainSize, chunkSize });
 }
 
 export function maxPlainSize(blobSize: number, chunkSize: number = BLOB_CHUNK_SIZE): number {
-  const room = blobSize - BLOB_HEADER_LENGTH;
-  if (room < BLOB_TAG_LENGTH) return 0;
-  const full = Math.floor(room / (chunkSize + BLOB_TAG_LENGTH));
-  const rest = room - full * (chunkSize + BLOB_TAG_LENGTH);
-  return full * chunkSize + Math.max(0, rest - BLOB_TAG_LENGTH);
-}
-
-function chunkNonce(prefix: Uint8Array, index: number): Uint8Array {
-  const nonce = new Uint8Array(12);
-  nonce.set(prefix, 0);
-  new DataView(nonce.buffer).setUint32(8, index, false);
-  return nonce;
-}
-
-function chunkAad(header: Uint8Array, final: boolean): Uint8Array {
-  const aad = new Uint8Array(header.length + 1);
-  aad.set(header, 0);
-  aad[header.length] = final ? 1 : 0;
-  return aad;
+  return coreCall("maxPlainSize", { blobSize, chunkSize });
 }
 
 /** Write {@link header} first, then each {@link seal} result in order. */
 export class BlobSealer {
   readonly header: Uint8Array;
   readonly chunkSize: number;
-  private readonly prefix: Uint8Array;
+  private readonly headerB64: string;
   private index = 0;
   private done = false;
 
@@ -82,14 +63,16 @@ export class BlobSealer {
     if (this.chunkSize < 1 || this.chunkSize > MAX_CHUNK_SIZE) {
       throw new Error(`chunk size ${this.chunkSize} is out of range`);
     }
-    this.prefix = opts.noncePrefix ?? randomBytes(8);
-    if (this.prefix.length !== 8) throw new Error("the nonce prefix must be 8 bytes");
-    const header = new Uint8Array(BLOB_HEADER_LENGTH);
-    header.set(MAGIC, 0);
-    header[MAGIC.length] = BLOB_FORMAT_VERSION;
-    new DataView(header.buffer).setUint32(MAGIC.length + 1, this.chunkSize, false);
-    header.set(this.prefix, MAGIC.length + 5);
-    this.header = header;
+    if (opts.noncePrefix && opts.noncePrefix.length !== 8) {
+      throw new Error("the nonce prefix must be 8 bytes");
+    }
+    this.header = unb64(
+      coreCall("blobHeader", {
+        chunkSize: this.chunkSize,
+        noncePrefix: opts.noncePrefix && b64(opts.noncePrefix),
+      }),
+    );
+    this.headerB64 = b64(this.header);
   }
 
   /** Exactly {@link chunkSize} bytes, or at most that for the last (`final`). */
@@ -99,8 +82,15 @@ export class BlobSealer {
       throw new Error(`chunk ${this.index} has ${chunk.length} bytes`);
     }
     if (this.index > 0xffffffff) throw new Error("too many chunks");
-    const nonce = chunkNonce(this.prefix, this.index);
-    const sealed = gcm(this.aek, nonce, chunkAad(this.header, final)).encrypt(chunk);
+    const sealed = unb64(
+      coreCall("sealBlobChunk", {
+        aek: b64(this.aek),
+        header: this.headerB64,
+        index: this.index,
+        chunk: b64(chunk),
+        last: final,
+      }),
+    );
     this.index++;
     this.done = final;
     return sealed;
@@ -112,8 +102,7 @@ export class BlobOpener {
   private readonly head = new Uint8Array(BLOB_HEADER_LENGTH);
   private headLength = 0;
   private format: "chunked" | "legacy" | null = null;
-  private header: Uint8Array | null = null;
-  private prefix: Uint8Array | null = null;
+  private header: string | null = null;
   /** The chunk being filled: opened only once more bytes show it is not the last. */
   private chunk: Uint8Array | null = null;
   private chunkLength = 0;
@@ -184,25 +173,29 @@ export class BlobOpener {
   }
 
   private readHeader(): void {
-    const view = new DataView(this.head.buffer);
-    const version = this.head[MAGIC.length];
-    if (version !== BLOB_FORMAT_VERSION) {
-      throw new BlobIntegrityError(`unknown blob format version ${version}`);
-    }
-    const chunkSize = view.getUint32(MAGIC.length + 1, false);
-    if (chunkSize < 1 || chunkSize > MAX_CHUNK_SIZE) {
-      throw new BlobIntegrityError(`blob chunk size ${chunkSize} is out of range`);
+    const header = b64(this.head);
+    let chunkSize: number;
+    try {
+      chunkSize = coreCall<number>("parseBlobHeader", { header });
+    } catch (e) {
+      throw new BlobIntegrityError((e as Error).message.replace(/^blob integrity: /, ""));
     }
     this.format = "chunked";
-    this.header = this.head.slice();
-    this.prefix = this.head.slice(MAGIC.length + 5, BLOB_HEADER_LENGTH);
+    this.header = header;
     this.chunk = new Uint8Array(chunkSize + BLOB_TAG_LENGTH);
   }
 
   private open(sealed: Uint8Array, final: boolean): Uint8Array {
-    const nonce = chunkNonce(this.prefix!, this.index);
     try {
-      const plain = gcm(this.aek, nonce, chunkAad(this.header!, final)).decrypt(sealed);
+      const plain = unb64(
+        coreCall("openBlobChunk", {
+          aek: b64(this.aek),
+          header: this.header,
+          index: this.index,
+          sealed: b64(sealed),
+          last: final,
+        }),
+      );
       this.index++;
       return plain;
     } catch {
@@ -229,9 +222,7 @@ export class BlobOpener {
     }
     this.legacy = [];
     try {
-      return gcm(this.aek, whole.subarray(0, LEGACY_IV_LENGTH)).decrypt(
-        whole.subarray(LEGACY_IV_LENGTH),
-      );
+      return unb64(coreCall("openLegacyBlob", { aek: b64(this.aek), blob: b64(whole) }));
     } catch {
       throw new BlobIntegrityError("the blob does not open: tampered or wrong key");
     }

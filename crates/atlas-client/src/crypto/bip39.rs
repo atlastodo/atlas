@@ -23,6 +23,25 @@ fn normalize(phrase: &str) -> String {
         .join(" ")
 }
 
+/// A fresh 24-word phrase (256 bits of entropy).
+pub fn generate_recovery_phrase() -> String {
+    let entropy: [u8; 32] = super::random_bytes();
+    let checksum = Sha256::digest(entropy)[0];
+    let words: Vec<&str> = wordlist().collect();
+    let mut bits = entropy.to_vec();
+    bits.push(checksum);
+    (0..24)
+        .map(|i| {
+            let mut index = 0usize;
+            for b in i * 11..i * 11 + 11 {
+                index = (index << 1) | usize::from((bits[b / 8] >> (7 - b % 8)) & 1);
+            }
+            words[index]
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Whether `phrase` is a valid BIP-39 English mnemonic (words and checksum).
 pub fn validate_recovery_phrase(phrase: &str) -> bool {
     let normalized = normalize(phrase);

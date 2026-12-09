@@ -1,13 +1,8 @@
 /**
- * What an invitee is shown before accepting (sync protocol 7): the project's name, icon, color and
- * kind, which the server cannot read any more, encrypted by the inviter under the project key the
- * invitee receives sealed with the invite. Bound to the project and the key id, and padded like a
- * field value, so the server can neither move it to another project nor learn the name's length.
+ * What an invitee sees of a project before accepting (name, icon, colour, kind), sealed under the
+ * project key and bound to the project and key id. Run by the client core.
  */
-
-import { decryptAesGcm, encryptAesGcm } from "./aes";
-import { padPlaintext, unpadPlaintext } from "./field";
-import { bytesToUtf8, utf8ToBytes } from "./utils";
+import { b64, coreCall } from "../core";
 
 export interface InvitePreview {
   name?: unknown;
@@ -23,11 +18,6 @@ export interface SealedInvitePreview {
   ct: string;
 }
 
-function previewAad(projectId: string, kid: string): Uint8Array {
-  return utf8ToBytes(JSON.stringify(["atlas-invite-preview", 1, projectId, kid]));
-}
-
-/** Under project key `pek` (id `kid`) of `projectId`. */
 export function sealInvitePreview(
   pek: Uint8Array,
   kid: string,
@@ -35,23 +25,24 @@ export function sealInvitePreview(
   preview: InvitePreview,
 ): SealedInvitePreview {
   const { name, icon, color, kind } = preview;
-  const plain = padPlaintext(utf8ToBytes(JSON.stringify({ name, icon, color, kind })), 64);
-  const { iv, ct } = encryptAesGcm(pek, plain, previewAad(projectId, kid));
-  return { v: 1, kid, iv, ct };
+  return coreCall("sealInvitePreview", {
+    pek: b64(pek),
+    kid,
+    projectId,
+    preview: { name, icon, color, kind },
+  });
 }
 
-/** Throws unless `pek` sealed it for `projectId`. */
 export function openInvitePreview(
   pek: Uint8Array,
   projectId: string,
   sealed: SealedInvitePreview,
 ): InvitePreview {
-  const plain = decryptAesGcm(pek, sealed, previewAad(projectId, sealed.kid));
-  const parsed: unknown = JSON.parse(bytesToUtf8(unpadPlaintext(plain)));
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error("malformed invite preview");
-  }
-  const { name, icon, color, kind } = parsed as InvitePreview;
+  const { name, icon, color, kind } = coreCall<InvitePreview>("openInvitePreview", {
+    pek: b64(pek),
+    projectId,
+    sealed: { v: sealed.v, kid: sealed.kid, iv: sealed.iv, ct: sealed.ct },
+  });
   return { name, icon, color, kind };
 }
 

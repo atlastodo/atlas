@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::api::{ApiClient, Transport, UreqTransport};
+#[cfg(feature = "http")]
+use crate::api::UreqTransport;
+use crate::api::{ApiClient, Transport};
 use crate::crypto::{
     derive_api_token_keys, parse_api_token, unwrap_api_token_app_keys, unwrap_api_token_keys,
     unwrap_signing_key, x25519_public_key, ApiTokenParts, Keyring, TODO_APP,
@@ -95,9 +97,17 @@ impl Session {
         }
         let todo = app == TODO_APP;
         let auth = derive_api_token_keys(&parts).auth;
+        #[cfg(feature = "http")]
         let transport = opts
             .transport
             .unwrap_or_else(|| Box::new(UreqTransport::default()));
+        #[cfg(not(feature = "http"))]
+        let transport = opts.transport.ok_or_else(|| {
+            Error::atlas(
+                "no_transport",
+                "built without the \"http\" feature: pass a transport",
+            )
+        })?;
         let mut api = ApiClient::new(&opts.server_url, transport);
         if opts.check_discovery {
             let discovery = api.get_discovery()?;

@@ -10,13 +10,9 @@
  *
  * Byte layouts are pinned by `test-vectors/pq_vectors.json`.
  */
-import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { gcm } from "@noble/ciphers/aes.js";
-import { decryptAesGcm, type EncryptedPayload } from "./aes";
-import { bytesToBase64, bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "./utils";
+import { b64, coreCall, unb64 } from "../core";
+import type { EncryptedPayload } from "./aes";
+import { bytesToHex, hexToBytes } from "./utils";
 
 /** X-Wing sizes in bytes. The secret key is the 32-byte seed. */
 export const XWING_PUBLIC_KEY_BYTES = 1216;
@@ -32,40 +28,35 @@ export interface PqIdentity {
   /** The X-Wing secret key (its seed). */
   kemSeed: Uint8Array;
   kemPublicKey: string;
-  /** The ML-DSA-65 secret key (expanded, 4032 bytes). */
+  /** The ML-DSA-65 secret key as its 32-byte seed (FIPS 204 ξ). */
   signingSecretKey: Uint8Array;
   signingPublicKey: string;
 }
 
-const KEM_INFO = "atlas-xwing-identity-v1";
-const SIG_INFO = "atlas-mldsa65-identity-v1";
-const RECOVERY_KEM_INFO = "atlas-recovery-kem-v1";
-const SEAL_INFO = "atlas-seal-v2";
-const FINGERPRINT_DOMAIN = utf8ToBytes("atlas-pq-identity-v1");
-
-const derive = (ikm: Uint8Array, info: string, salt?: Uint8Array) =>
-  hkdf(sha256, ikm, salt, utf8ToBytes(info), 32);
-
 /** The post-quantum identity of the account whose app key (for todo, the DEK) is `appKey`. */
 export function derivePqIdentity(appKey: Uint8Array): PqIdentity {
   if (appKey.byteLength !== 32) throw new Error("an app key is 32 bytes");
-  const kemSeed = derive(appKey, KEM_INFO);
-  const sig = ml_dsa65.keygen(derive(appKey, SIG_INFO));
+  const id = coreCall<{
+    kemSeed: string;
+    signingSeed: string;
+    kemPublicKey: string;
+    signingPublicKey: string;
+  }>("derivePqIdentity", { appKey: b64(appKey) });
   return {
-    kemSeed,
-    kemPublicKey: xwingPublicKey(kemSeed),
-    signingSecretKey: sig.secretKey,
-    signingPublicKey: bytesToHex(sig.publicKey),
+    kemSeed: unb64(id.kemSeed),
+    kemPublicKey: id.kemPublicKey,
+    signingSecretKey: unb64(id.signingSeed),
+    signingPublicKey: id.signingPublicKey,
   };
 }
 
 /** The recovery X-Wing seed: from the phrase's BIP-39 seed and the account salt, like the rest. */
 export function deriveRecoveryKemSeed(phraseSeed: Uint8Array, salt: Uint8Array): Uint8Array {
-  return derive(phraseSeed, RECOVERY_KEM_INFO, salt);
+  return unb64(coreCall("deriveRecoveryKemSeed", { phraseSeed: b64(phraseSeed), salt: b64(salt) }));
 }
 
 export function xwingPublicKey(seed: Uint8Array): string {
-  return bytesToHex(ml_kem768_x25519.keygen(seed).publicKey);
+  return coreCall("xwingPublicKey", { seed: b64(seed) });
 }
 
 /**
@@ -73,15 +64,7 @@ export function xwingPublicKey(seed: Uint8Array): string {
  * ML-DSA-65 key): what the trust state pins and safety numbers cover.
  */
 export function pqFingerprint(kemPublicKey: string, signingPublicKey: string): string {
-  const kem = hexToBytes(kemPublicKey.toLowerCase());
-  const sig = hexToBytes(signingPublicKey.toLowerCase());
-  if (kem.length !== XWING_PUBLIC_KEY_BYTES) throw new Error("not an X-Wing public key");
-  if (sig.length !== MLDSA65_PUBLIC_KEY_BYTES) throw new Error("not an ML-DSA-65 public key");
-  const input = new Uint8Array(FINGERPRINT_DOMAIN.length + kem.length + sig.length);
-  input.set(FINGERPRINT_DOMAIN, 0);
-  input.set(kem, FINGERPRINT_DOMAIN.length);
-  input.set(sig, FINGERPRINT_DOMAIN.length + kem.length);
-  return bytesToHex(sha256(input));
+  return coreCall("pqFingerprint", { kemPublicKey, signingPublicKey });
 }
 
 export function isXwingPublicKey(hex: unknown): hex is string {
@@ -134,18 +117,14 @@ export function xwingSeal(
   aad?: Uint8Array,
   rand?: PqSealRandomness,
 ): { encapsulated: string; encryptedKey: EncryptedPayload } {
-  const pk = hexToBytes(recipientPublicKey.toLowerCase());
-  if (pk.length !== XWING_PUBLIC_KEY_BYTES) throw new Error("not an X-Wing public key");
-  const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(pk, rand?.encapsulation);
-  const key = derive(sharedSecret, info);
-  const iv = rand?.iv ?? randomBytes(12);
-  const ct = gcm(key, iv, aad).encrypt(target);
-  sharedSecret.fill(0);
-  key.fill(0);
-  return {
-    encapsulated: bytesToHex(cipherText),
-    encryptedKey: { iv: bytesToBase64(iv), ct: bytesToBase64(ct) },
-  };
+  return coreCall("xwingSeal", {
+    target: b64(target),
+    recipientPublicKey,
+    info,
+    aad: aad && b64(aad),
+    randomness: rand && b64(rand.encapsulation),
+    iv: rand && b64(rand.iv),
+  });
 }
 
 export function xwingOpen(
@@ -154,16 +133,14 @@ export function xwingOpen(
   info: string,
   aad?: Uint8Array,
 ): Uint8Array {
-  const ct = hexToBytes(sealed.encapsulated.toLowerCase());
-  if (ct.length !== XWING_CIPHERTEXT_BYTES) throw new Error("not an X-Wing ciphertext");
-  const sharedSecret = ml_kem768_x25519.decapsulate(ct, seed);
-  const key = derive(sharedSecret, info);
-  try {
-    return decryptAesGcm(key, sealed.encryptedKey, aad);
-  } finally {
-    sharedSecret.fill(0);
-    key.fill(0);
-  }
+  return unb64(
+    coreCall("xwingOpen", {
+      sealed: { encapsulated: sealed.encapsulated, encryptedKey: sealed.encryptedKey },
+      seed: b64(seed),
+      info,
+      aad: aad && b64(aad),
+    }),
+  );
 }
 
 /**
@@ -175,14 +152,25 @@ export function sealKeyPq(
   recipientKemPublicKey: string,
   rand?: PqSealRandomness,
 ): PqSealedKey {
-  return {
-    kem: "xwing",
-    ...xwingSeal(targetKey, recipientKemPublicKey, SEAL_INFO, undefined, rand),
-  };
+  return coreCall("sealKeyPq", {
+    target: b64(targetKey),
+    recipientKemPublicKey,
+    randomness: rand && b64(rand.encapsulation),
+    iv: rand && b64(rand.iv),
+  });
 }
 
 export function unsealKeyPq(sealed: PqSealedKey, kemSeed: Uint8Array): Uint8Array {
-  return xwingOpen(sealed, kemSeed, SEAL_INFO);
+  return unb64(
+    coreCall("unsealKeyPq", {
+      sealed: {
+        kem: sealed.kem,
+        encapsulated: sealed.encapsulated,
+        encryptedKey: sealed.encryptedKey,
+      },
+      kemSeed: b64(kemSeed),
+    }),
+  );
 }
 
 /** ML-DSA-65 over `message` (empty context). `deterministic` is for the vectors only. */
@@ -191,7 +179,9 @@ export function mlDsaSign(
   message: Uint8Array,
   deterministic = false,
 ): Uint8Array {
-  return ml_dsa65.sign(message, secretKey, deterministic ? { extraEntropy: false } : {});
+  return hexToBytes(
+    coreCall("mlDsaSign", { seed: b64(secretKey), message: b64(message), deterministic }),
+  );
 }
 
 export function mlDsaVerify(
@@ -200,11 +190,12 @@ export function mlDsaVerify(
   message: Uint8Array,
 ): boolean {
   try {
-    const pk = hexToBytes(publicKey.toLowerCase());
-    if (pk.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) {
-      return false;
-    }
-    return ml_dsa65.verify(signature, message, pk);
+    if (signature.length !== MLDSA65_SIGNATURE_BYTES) return false;
+    return coreCall("mlDsaVerify", {
+      publicKey,
+      signature: bytesToHex(signature),
+      message: b64(message),
+    });
   } catch {
     return false;
   }

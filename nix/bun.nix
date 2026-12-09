@@ -14,6 +14,7 @@
 }:
 {
   "@atlastodo/client-core" = copyPathToStore ../packages/client-core;
+  "@atlastodo/core-wasm" = copyPathToStore ../packages/core-wasm;
   "@atlastodo/sdk" = copyPathToStore ../packages/sdk;
   "@noble/ciphers@2.4.0" = fetchurl {
     url = "https://registry.npmjs.org/@noble/ciphers/-/ciphers-2.4.0.tgz";

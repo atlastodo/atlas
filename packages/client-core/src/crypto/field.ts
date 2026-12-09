@@ -9,11 +9,7 @@
  * long one. Version 1 (unpadded, no associated data) is read, never written.
  */
 
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { hmac } from "@noble/hashes/hmac.js";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { decryptAesGcm, encryptAesGcm } from "./aes";
-import { bytesToHex, bytesToUtf8, utf8ToBytes } from "./utils";
+import { b64, coreCall, unb64 } from "../core";
 
 export const FIELD_ENVELOPE_VERSION = 2;
 
@@ -41,45 +37,12 @@ export function keyScopeLabel(scope: KeyScope): string {
   return scope.kind === "personal" ? "personal" : `project:${scope.projectId}`;
 }
 
-/** The associated data: every part length-delimited by JSON, so no two contexts collide. */
-function fieldAad(at: FieldLocation, scope: KeyScope, kid: string): Uint8Array {
-  return utf8ToBytes(
-    JSON.stringify([
-      "atlas-field",
-      FIELD_ENVELOPE_VERSION,
-      at.entity,
-      at.entityId,
-      at.field,
-      keyScopeLabel(scope),
-      kid,
-    ]),
-  );
-}
-
 /**
  * The padded size for `n` bytes of plaintext plus the one-byte pad marker: at least `min` (32 for
  * version 2), then the next power of two up to 1 KiB, then the next multiple of 1 KiB.
  */
 export function paddedLength(n: number, min = 32): number {
-  const needed = n + 1;
-  if (needed <= min) return min;
-  if (needed <= 1024) return 2 ** Math.ceil(Math.log2(needed));
-  return Math.ceil(needed / 1024) * 1024;
-}
-
-/** Append 0x80 and zeros up to the bucket size (ISO/IEC 7816-4 padding). */
-export function padPlaintext(data: Uint8Array, min = 32): Uint8Array {
-  const out = new Uint8Array(paddedLength(data.length, min));
-  out.set(data, 0);
-  out[data.length] = 0x80;
-  return out;
-}
-
-export function unpadPlaintext(data: Uint8Array): Uint8Array {
-  let end = data.length - 1;
-  while (end >= 0 && data[end] === 0) end--;
-  if (end < 0 || data[end] !== 0x80) throw new Error("bad field padding");
-  return data.subarray(0, end);
+  return coreCall("paddedLength", { n, min });
 }
 
 export function encryptField(
@@ -89,9 +52,15 @@ export function encryptField(
   at: FieldLocation,
   value: unknown,
 ): FieldEnvelopeV2 {
-  const plain = padPlaintext(utf8ToBytes(JSON.stringify(value)));
-  const { iv, ct } = encryptAesGcm(key, plain, fieldAad(at, scope, kid));
-  return { __enc: 2, kid, iv, ct };
+  return coreCall("encryptField", {
+    key: b64(key),
+    scope: keyScopeLabel(scope),
+    entity: at.entity,
+    entityId: at.entityId,
+    field: at.field,
+    kid,
+    value: value ?? null,
+  });
 }
 
 /**
@@ -104,8 +73,14 @@ export function decryptField(
   at: FieldLocation,
   envelope: FieldEnvelopeV2,
 ): unknown {
-  const plain = decryptAesGcm(key, envelope, fieldAad(at, scope, envelope.kid));
-  return JSON.parse(bytesToUtf8(unpadPlaintext(plain)));
+  return coreCall("decryptField", {
+    key: b64(key),
+    scope: keyScopeLabel(scope),
+    entity: at.entity,
+    entityId: at.entityId,
+    field: at.field,
+    envelope,
+  });
 }
 
 /** Sync protocol 7's envelope (docs/decisions/0006). */
@@ -138,20 +113,6 @@ export interface SealedField {
   value: unknown;
 }
 
-function fieldAadV3(at: WireLocation, scope: KeyScope, kid: string): Uint8Array {
-  return utf8ToBytes(
-    JSON.stringify([
-      "atlas-field",
-      FIELD_ENVELOPE_V3,
-      at.entity,
-      at.entityId,
-      at.field,
-      keyScopeLabel(scope),
-      kid,
-    ]),
-  );
-}
-
 export function sealField(
   key: Uint8Array,
   kid: string,
@@ -159,12 +120,17 @@ export function sealField(
   at: WireLocation,
   sealed: SealedField,
 ): FieldEnvelopeV3 {
-  const plain = padPlaintext(
-    utf8ToBytes(JSON.stringify([sealed.kind, sealed.field, sealed.value ?? null])),
-    FIELD_V3_MIN_PADDING,
-  );
-  const { iv, ct } = encryptAesGcm(key, plain, fieldAadV3(at, scope, kid));
-  return { __enc: 3, kid, iv, ct };
+  return coreCall("sealField", {
+    key: b64(key),
+    scope: keyScopeLabel(scope),
+    entity: at.entity,
+    entityId: at.entityId,
+    field: at.field,
+    kid,
+    sealedKind: sealed.kind,
+    sealedField: sealed.field,
+    value: sealed.value ?? null,
+  });
 }
 
 /**
@@ -177,17 +143,14 @@ export function openSealedField(
   at: WireLocation,
   envelope: FieldEnvelopeV3,
 ): SealedField {
-  const plain = decryptAesGcm(key, envelope, fieldAadV3(at, scope, envelope.kid));
-  const parsed: unknown = JSON.parse(bytesToUtf8(unpadPlaintext(plain)));
-  if (
-    !Array.isArray(parsed) ||
-    parsed.length !== 3 ||
-    typeof parsed[0] !== "string" ||
-    typeof parsed[1] !== "string"
-  ) {
-    throw new Error("malformed sealed field");
-  }
-  return { kind: parsed[0], field: parsed[1], value: parsed[2] };
+  return coreCall("openSealedField", {
+    key: b64(key),
+    scope: keyScopeLabel(scope),
+    entity: at.entity,
+    entityId: at.entityId,
+    field: at.field,
+    envelope,
+  });
 }
 
 export function isFieldEnvelopeV3(v: unknown): v is FieldEnvelopeV3 {
@@ -203,7 +166,7 @@ export function isFieldEnvelopeV3(v: unknown): v is FieldEnvelopeV3 {
 
 /** The key a scope's field tags are made with: HKDF-SHA256 of the encrypting key. */
 export function fieldTagKey(key: Uint8Array): Uint8Array {
-  return hkdf(sha256, key, undefined, utf8ToBytes("atlas-field-tag-v1"), 32);
+  return unb64(coreCall("fieldTagKey", { key: b64(key) }));
 }
 
 const TAG_RE = /^[0-9a-f]{32}$/;
@@ -218,12 +181,7 @@ export function fieldTag(
   kind: string,
   field: string,
 ): string {
-  const mac = hmac(
-    sha256,
-    tagKey,
-    utf8ToBytes(JSON.stringify(["atlas-field-tag", 1, entityId, kind, field])),
-  );
-  return bytesToHex(mac.subarray(0, 16));
+  return coreCall("fieldTag", { tagKey: b64(tagKey), entityId, kind, field });
 }
 
 export function isFieldTag(name: string): boolean {

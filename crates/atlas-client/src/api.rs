@@ -54,10 +54,12 @@ pub trait Transport: Send + Sync {
 }
 
 /// Blocking HTTPS over rustls with the bundled web PKI roots.
+#[cfg(feature = "http")]
 pub struct UreqTransport {
     agent: ureq::Agent,
 }
 
+#[cfg(feature = "http")]
 impl UreqTransport {
     pub fn new(timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
@@ -71,12 +73,14 @@ impl UreqTransport {
     }
 }
 
+#[cfg(feature = "http")]
 impl Default for UreqTransport {
     fn default() -> Self {
         Self::new(DEFAULT_FETCH_TIMEOUT)
     }
 }
 
+#[cfg(feature = "http")]
 impl Transport for UreqTransport {
     fn send(
         &self,

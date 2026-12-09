@@ -2,7 +2,7 @@
 // The third-party code Atlas core ships, and its licences.
 //
 // The JavaScript side is every package reachable through `dependencies` (and installed peer and
-// optional dependencies) from the core packages (client-core, sdk). Dev dependencies
+// optional dependencies) from the core packages (core-wasm, core-native, client-core, sdk). Dev dependencies
 // (build tools, tests) are not shipped or listed. The apps keep their own notices, in their
 // releases and images (the todo app's image adds its web app's notices on top of this one). The
 // Rust side is the normal (non-dev, non-build) dependency closure of atlas-server for Linux, from
@@ -20,7 +20,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const WORKSPACES = ["packages/client-core", "packages/sdk"];
+const WORKSPACES = [
+  "packages/core-wasm",
+  "packages/core-native",
+  "packages/client-core",
+  "packages/sdk",
+];
 
 // deny.toml's list, and the permissive licences the shipped JS tree adds (each checked by hand).
 const ALLOW = new Set([

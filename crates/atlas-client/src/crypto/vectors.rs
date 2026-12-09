@@ -760,3 +760,97 @@ fn pq_vectors() {
     assert_eq!(safety_number(&ka, &kb).unwrap(), s(n, "number"));
     assert_eq!(safety_number(&kb, &ka).unwrap(), s(n, "number"));
 }
+
+#[test]
+fn passkey_slots_reproduce_the_vectors() {
+    let f = fixture("passkey_vectors.json");
+    assert_eq!(passkey_prf_input_base64url(), s(&f, "prf_input"));
+    for v in f["vectors"].as_array().unwrap() {
+        let prf = from_hex(s(v, "prf_output")).unwrap();
+        let id = s(v, "credential_id");
+        assert_eq!(passkey_slot(id).unwrap(), s(v, "slot"));
+        let key = derive_passkey_slot_key(&prf, id).unwrap();
+        assert_eq!(hex::encode(key), s(v, "slot_key"));
+        let wrap: RootKeyWrap = serde_json::from_value(v["passkey_slot"].clone()).unwrap();
+        let root = unwrap_root_key(&wrap, &key, s(v, "user_id"), s(v, "slot")).unwrap();
+        assert_eq!(hex::encode(root), s(v, "root_key"));
+    }
+    assert!(derive_passkey_slot_key(&[0; 31], "AA").is_err());
+}
+
+#[test]
+fn blobs_open_only_whole_and_in_order() {
+    let aek = [7u8; 32];
+    for size in [0usize, 1, 99, 100, 250] {
+        let plain: Vec<u8> = (0..size).map(|i| i as u8).collect();
+        let sealed = seal_blob_with(&aek, &plain, [1; 8], 100).unwrap();
+        assert_eq!(sealed.len(), sealed_blob_size(size, 100));
+        assert!(max_plain_size(sealed.len(), 100) >= size);
+        assert_eq!(open_blob(&aek, &sealed, None).unwrap(), plain);
+        let mut cut = sealed.clone();
+        cut.truncate(sealed.len() - 1);
+        assert!(open_blob(&aek, &cut, None).is_err());
+        if size > 100 {
+            // Dropping the last chunk leaves a "last" chunk that was not sealed as one.
+            assert!(open_blob(&aek, &sealed[..BLOB_HEADER_LENGTH + 116], None).is_err());
+        }
+    }
+    let sealed = seal_blob(&aek, b"hello").unwrap();
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"hello"));
+    assert!(open_blob(&aek, &sealed, Some(&sha)).is_ok());
+    assert!(open_blob(&aek, &sealed, Some(&"0".repeat(64))).is_err());
+    assert!(open_blob(&[8u8; 32], &sealed, None).is_err());
+    // An older client's single AES-GCM message.
+    let p = encrypt_aes_gcm_with_iv(&aek, b"old", &[], [3; 12]).unwrap();
+    let mut legacy = from_base64(&p.iv).unwrap();
+    legacy.extend(from_base64(&p.ct).unwrap());
+    assert_eq!(open_blob(&aek, &legacy, None).unwrap(), b"old");
+}
+
+#[test]
+fn invite_previews_and_attachment_keys_are_bound() {
+    let pek = [9u8; 32];
+    let sealed =
+        seal_invite_preview(&pek, "k1", "p1", &json!({"name": "Team", "secret": 1})).unwrap();
+    assert_eq!(
+        open_invite_preview(&pek, "p1", &sealed).unwrap(),
+        json!({"name": "Team"})
+    );
+    assert!(open_invite_preview(&pek, "p2", &sealed).is_err());
+
+    let scope = KeyScope::Project("p1".into());
+    let w = wrap_attachment_key(&[5; 32], &pek, "k1", &scope, "a1").unwrap();
+    let wv = serde_json::to_value(&w).unwrap();
+    assert_eq!(
+        unwrap_attachment_key(&wv, &pek, &scope, "a1").unwrap(),
+        [5; 32]
+    );
+    assert!(unwrap_attachment_key(&wv, &pek, &scope, "a2").is_err());
+    assert!(unwrap_attachment_key(&wv, &pek, &KeyScope::Personal, "a1").is_err());
+}
+
+#[test]
+fn hedged_hybrid_signatures_and_new_phrases_verify() {
+    let (secret, public) = generate_signing_keypair();
+    let pq = derive_pq_identity(&[4; 32]);
+    let sealed = seal_key(&[1; 32], &x25519_public_key(&[2; 32])).unwrap();
+    let f = DeliveryFields {
+        project_id: "p",
+        recipient_id: "u",
+        key_id: "k",
+        sealed: (&sealed).into(),
+    };
+    let a = sign_delivery_hybrid(&secret, &pq, &f).unwrap();
+    let b = sign_delivery_hybrid(&secret, &pq, &f).unwrap();
+    assert_ne!(a, b, "hedged");
+    assert!(verify_delivery_from(
+        &public,
+        Some(&pq.signing_public_key),
+        &a,
+        &f
+    ));
+    let phrase = generate_recovery_phrase();
+    assert_eq!(phrase.split(' ').count(), 24);
+    assert!(validate_recovery_phrase(&phrase));
+    assert_ne!(phrase, generate_recovery_phrase());
+}

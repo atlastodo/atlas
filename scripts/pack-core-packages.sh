@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 #
-# Packs the publishable core packages into npm tarballs: atlastodo-client-core-X.Y.Z.tgz and
-# atlastodo-sdk-X.Y.Z.tgz in OUT_DIR (default: dist-packages/).
+# Packs the publishable core packages into npm tarballs: atlastodo-core-wasm-X.Y.Z.tgz,
+# atlastodo-core-native-X.Y.Z.tgz, atlastodo-client-core-X.Y.Z.tgz and atlastodo-sdk-X.Y.Z.tgz in
+# OUT_DIR (default: dist-packages/). core-wasm's build compiles crates/atlas-bridge to WebAssembly
+# (the wasm32 target, wasm-bindgen and wasm-opt), core-native's for the Android ABIs (the NDK,
+# cargo-ndk and the Android targets), as in the devenv shell.
 # The release attaches them to the GitHub Release (and publishes them to npm when NPM_TOKEN is set);
 # locally it is the `packages:pack` devenv script.
 #
@@ -19,7 +22,7 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
 VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT/package.json")"
-for pkg in client-core sdk; do
+for pkg in core-wasm core-native client-core sdk; do
   dir="$ROOT/packages/$pkg"
   [[ "$(node -p 'require(process.argv[1]).version' "$dir/package.json")" == "$VERSION" ]] || {
     echo "error: packages/$pkg is not at $VERSION; run version:bump" >&2
@@ -35,7 +38,16 @@ for pkg in client-core sdk; do
     exit 1
   fi
   listing="$(tar -tzf "$tgz")"
-  for f in package/dist/index.js package/dist/index.d.ts package/LICENSE; do
+  if [[ "$pkg" == core-wasm ]]; then
+    want=(package/src/index.js package/src/node.js package/pkg/atlas_bridge.js package/pkg/atlas_bridge_bg.wasm package/LICENSE)
+  elif [[ "$pkg" == core-native ]]; then
+    want=(package/LICENSE)
+    for abi in arm64-v8a armeabi-v7a x86_64; do want+=("package/android/jniLibs/$abi/libatlas_bridge.so"); done
+    want+=(package/linux/x64/libatlas_bridge.so)
+  else
+    want=(package/dist/index.js package/dist/index.d.ts package/LICENSE)
+  fi
+  for f in "${want[@]}"; do
     grep -qx "$f" <<<"$listing" || { echo "error: $tgz lacks $f" >&2; exit 1; }
   done
   echo "$tgz"

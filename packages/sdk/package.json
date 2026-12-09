@@ -47,7 +47,8 @@
     "test": "bun test --parallel --conditions=@atlastodo/source"
   },
   "dependencies": {
-    "@atlastodo/client-core": "workspace:*"
+    "@atlastodo/client-core": "workspace:*",
+    "@atlastodo/core-wasm": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

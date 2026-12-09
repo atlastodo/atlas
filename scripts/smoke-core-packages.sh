@@ -24,11 +24,13 @@ cat >"$work/package.json" <<EOF
   "private": true,
   "type": "module",
   "dependencies": {
+    "@atlastodo/core-wasm": "$(tgz core-wasm)",
     "@atlastodo/client-core": "$(tgz client-core)",
     "@atlastodo/sdk": "$(tgz sdk)",
     "typescript": "$TS"
   },
   "overrides": {
+    "@atlastodo/core-wasm": "$(tgz core-wasm)",
     "@atlastodo/client-core": "$(tgz client-core)"
   }
 }
@@ -70,8 +72,10 @@ out="$(cd "$work" && node --input-type=module -e '
     const m = await import(e);
     if (Object.keys(m).length === 0) throw new Error(`${e} exports nothing`);
   }
-  const { generateDek } = await import("@atlastodo/client-core");
-  console.log(generateDek().length);
+  // The SDK loaded the client core (WebAssembly) on import: a key wrap runs in it.
+  const { generateDek, unwrapKey, wrapKey } = await import("@atlastodo/client-core");
+  const dek = generateDek(), kek = generateDek();
+  console.log(unwrapKey(wrapKey(dek, kek), kek).length);
 ')"
 [[ "$out" == 32 ]] || { echo "error: unexpected output from the Node import: $out" >&2; exit 1; }
 echo "core packages $VERSION: install, Node import and tsc (nodenext, bundler) OK"

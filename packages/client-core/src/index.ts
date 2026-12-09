@@ -30,4 +30,5 @@ export * from "./password";
 export * from "./rootKey";
 export * from "./passkeys";
 export * from "./crypto";
+export * from "./core";
 export * from "./text";

@@ -1,6 +1,4 @@
 import { describe, expect, it, test } from "bun:test";
-import { pbkdf2 } from "@noble/hashes/pbkdf2.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -21,7 +19,6 @@ import {
   Keyring,
   MissingScopeKey,
   sealKey,
-  setPbkdf2Provider,
   unsealKey,
   unwrapKey,
   utf8ToBytes,
@@ -65,49 +62,6 @@ describe("Key Derivation (KDF)", () => {
     });
     expect(async.authHash).toBe(sync.authHash);
     expect(bytesToHex(async.mek)).toBe(bytesToHex(sync.mek));
-  });
-
-  test("deriveAuthAndMekAsync honors a registered native provider", async () => {
-    // Stand-in for quick-crypto: computes the same PBKDF2 via @noble, but through the provider
-    // interface (and proves the provider is actually consulted, not bypassed).
-    let calls = 0;
-    setPbkdf2Provider(async (password, saltBytes, iterations, keyLength) => {
-      calls++;
-      return pbkdf2(sha256, password, saltBytes, { c: iterations, dkLen: keyLength });
-    });
-    try {
-      const salt = generateSalt();
-      const sync = deriveAuthAndMek("provider-check", salt, 1000);
-      const async = await deriveAuthAndMekAsync("provider-check", salt, {
-        version: 1,
-        iterations: 1000,
-      });
-      expect(calls).toBe(1);
-      expect(async.authHash).toBe(sync.authHash);
-      expect(bytesToHex(async.mek)).toBe(bytesToHex(sync.mek));
-    } finally {
-      setPbkdf2Provider(null);
-    }
-  });
-
-  test("deriveAuthAndMekAsync falls back to pure JS when the provider throws", async () => {
-    // On-device reality: a missing/failing native module (Expo Go, Jest, a broken build) must slow
-    // login down, never break it.
-    setPbkdf2Provider(async () => {
-      throw new Error("native module unavailable");
-    });
-    try {
-      const salt = generateSalt();
-      const sync = deriveAuthAndMek("fallback-check", salt, 1000);
-      const async = await deriveAuthAndMekAsync("fallback-check", salt, {
-        version: 1,
-        iterations: 1000,
-      });
-      expect(async.authHash).toBe(sync.authHash);
-      expect(bytesToHex(async.mek)).toBe(bytesToHex(sync.mek));
-    } finally {
-      setPbkdf2Provider(null);
-    }
   });
 });
 

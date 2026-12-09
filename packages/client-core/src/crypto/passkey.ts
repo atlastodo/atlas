@@ -12,44 +12,42 @@
  * Pinned by `test-vectors/passkey_vectors.json`.
  */
 
-import { sha256 } from "@noble/hashes/sha2.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
+import { b64, coreCall, unb64 } from "../core";
 import type { RootKeySlot } from "./rootKey";
-import { trimTrailing } from "../text";
-import { base64UrlToBytes, bytesToBase64Url, utf8ToBytes } from "./utils";
 
 export const PASSKEY_PRF_LABEL = "atlas-passkey-prf-v1";
-const SLOT_INFO = "atlas-passkey-slot-v1";
 
 /** The PRF input every passkey evaluates (32 bytes). */
 export function passkeyPrfInput(): Uint8Array {
-  return sha256(utf8ToBytes(PASSKEY_PRF_LABEL));
+  return decodeBase64Url(passkeyPrfInputBase64Url());
 }
 
 /** The PRF input as WebAuthn JSON carries it (unpadded base64url). */
 export function passkeyPrfInputBase64Url(): string {
-  return bytesToBase64Url(passkeyPrfInput());
+  return coreCall("passkeyPrfInput");
 }
 
 /** Decode a WebAuthn base64url field, padded or not; throws on anything else. */
 export function decodeBase64Url(text: string): Uint8Array {
-  const bytes = base64UrlToBytes(trimTrailing(text, "="));
-  if (!bytes) throw new Error("not base64url");
-  return bytes;
+  try {
+    return unb64(coreCall("decodeBase64Url", { text }));
+  } catch {
+    throw new Error("not base64url");
+  }
 }
 
 /** A credential id normalized to unpadded base64url, the form slots and the server use. */
 export function normalizeCredentialId(credentialId: string): string {
-  return bytesToBase64Url(decodeBase64Url(credentialId));
+  return coreCall("normalizeCredentialId", { credentialId });
 }
 
 /** The root key slot of a passkey. */
 export function passkeySlot(credentialId: string): RootKeySlot {
-  return `passkey:${normalizeCredentialId(credentialId)}`;
+  return coreCall("passkeySlot", { credentialId });
 }
 
 /** The 32-byte key that wraps the root key in a passkey's slot. */
 export function derivePasskeySlotKey(prfOutput: Uint8Array, credentialId: string): Uint8Array {
   if (prfOutput.byteLength !== 32) throw new Error("a PRF output is 32 bytes");
-  return hkdf(sha256, prfOutput, decodeBase64Url(credentialId), utf8ToBytes(SLOT_INFO), 32);
+  return unb64(coreCall("derivePasskeySlotKey", { prfOutput: b64(prfOutput), credentialId }));
 }

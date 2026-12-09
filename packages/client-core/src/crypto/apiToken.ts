@@ -9,21 +9,9 @@
  *   moved to another token, account or slot does not open.
  */
 
-import { sha256 } from "@noble/hashes/sha2.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { decryptAesGcm, encryptAesGcm } from "./aes";
-import {
-  base64UrlToBytes,
-  bytesToBase64Url,
-  bytesToHex,
-  hexToBytes,
-  randomBytes,
-  utf8ToBytes,
-} from "./utils";
+import { b64, CoreError, coreCall, unb64 } from "../core";
 
 export const API_TOKEN_PREFIX = "atlas_pat_";
-const ID_BYTES = 16;
-const SECRET_BYTES = 32;
 
 export interface ApiTokenParts {
   /** The token id, as a lowercase UUID. */
@@ -45,58 +33,36 @@ export class InvalidApiTokenError extends Error {
   }
 }
 
-const toBase64Url = bytesToBase64Url;
-const fromBase64Url = base64UrlToBytes;
-
-function uuidFromBytes(b: Uint8Array): string {
-  const h = bytesToHex(b);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
-
 /** A fresh token: a random v4-layout id and a random secret. */
+type TokenJson = { token: string; id: string; secret: string };
+
+const partsOf = (t: TokenJson): ApiTokenParts => ({ id: t.id, secret: unb64(t.secret) });
+const tokenArgs = (p: ApiTokenParts) => ({ id: p.id, secret: b64(p.secret) });
+
 export function generateApiToken(): ApiTokenParts {
-  const id = randomBytes(ID_BYTES);
-  id[6] = (id[6]! & 0x0f) | 0x40;
-  id[8] = (id[8]! & 0x3f) | 0x80;
-  return { id: uuidFromBytes(id), secret: randomBytes(SECRET_BYTES) };
+  return partsOf(coreCall<TokenJson>("generateApiToken"));
 }
 
 /** The token string a user copies into an integration. */
 export function formatApiToken(parts: ApiTokenParts): string {
-  const raw = new Uint8Array(ID_BYTES + SECRET_BYTES);
-  raw.set(hexToBytes(parts.id.replace(/-/g, "")), 0);
-  raw.set(parts.secret, ID_BYTES);
-  return API_TOKEN_PREFIX + toBase64Url(raw);
+  return coreCall<TokenJson>("formatApiToken", tokenArgs(parts)).token;
 }
 
 /** Read a token string (surrounding whitespace allowed); throws {@link InvalidApiTokenError}. */
 export function parseApiToken(token: string): ApiTokenParts {
-  const trimmed = token.trim();
-  if (!trimmed.startsWith(API_TOKEN_PREFIX)) throw new InvalidApiTokenError();
-  const raw = fromBase64Url(trimmed.slice(API_TOKEN_PREFIX.length));
-  if (!raw || raw.length !== ID_BYTES + SECRET_BYTES) throw new InvalidApiTokenError();
-  return { id: uuidFromBytes(raw.slice(0, ID_BYTES)), secret: raw.slice(ID_BYTES) };
+  try {
+    return partsOf(coreCall<TokenJson>("parseApiToken", { token: token.trim() }));
+  } catch (e) {
+    if (e instanceof CoreError) throw new InvalidApiTokenError();
+    throw e;
+  }
 }
 
 /** The values a token's secret derives: the auth value (hex) and the wrapping key. */
 export function deriveApiTokenKeys(parts: ApiTokenParts): { auth: string; wrapKey: Uint8Array } {
-  const salt = hexToBytes(parts.id.replace(/-/g, ""));
-  return {
-    auth: bytesToHex(hkdf(sha256, parts.secret, salt, utf8ToBytes("atlas-pat-auth-v1"), 32)),
-    wrapKey: hkdf(sha256, parts.secret, salt, utf8ToBytes("atlas-pat-wrap-v1"), 32),
-  };
+  const k = coreCall<{ auth: string; wrapKey: string }>("deriveApiTokenKeys", tokenArgs(parts));
+  return { auth: k.auth, wrapKey: unb64(k.wrapKey) };
 }
-
-/**
- * Which key a wrap holds: the todo key (the DEK) and identity keep their original slot names;
- * another app's are `app_key:<app>` and `app_private_key:<app>`.
- */
-type WrapSlot = "dek" | "private_key" | `app_key:${string}` | `app_private_key:${string}`;
-
-const wrapAad = (userId: string, tokenId: string, slot: WrapSlot) =>
-  utf8ToBytes(
-    JSON.stringify(["atlas-pat-wrap", 1, userId.toLowerCase(), tokenId.toLowerCase(), slot]),
-  );
 
 /** Wrap the account's DEK and X25519 private key for the token `parts`. */
 export function wrapKeysForApiToken(
@@ -104,14 +70,12 @@ export function wrapKeysForApiToken(
   userId: string,
   keys: { dek: Uint8Array; privateKey: Uint8Array },
 ): { wrapped_dek: ApiTokenWrap; wrapped_private_key: ApiTokenWrap } {
-  const { wrapKey } = deriveApiTokenKeys(parts);
-  return {
-    wrapped_dek: { v: 1, ...encryptAesGcm(wrapKey, keys.dek, wrapAad(userId, parts.id, "dek")) },
-    wrapped_private_key: {
-      v: 1,
-      ...encryptAesGcm(wrapKey, keys.privateKey, wrapAad(userId, parts.id, "private_key")),
-    },
-  };
+  return coreCall("wrapKeysForApiToken", {
+    ...tokenArgs(parts),
+    userId,
+    dek: b64(keys.dek),
+    privateKey: b64(keys.privateKey),
+  });
 }
 
 /**
@@ -126,17 +90,13 @@ export function unwrapApiTokenKeys(
   if (!wrapped.wrapped_dek || !wrapped.wrapped_private_key) {
     throw new Error("this API token carries no todo key");
   }
-  const { wrapKey } = deriveApiTokenKeys(parts);
-  const dek = decryptAesGcm(wrapKey, wrapped.wrapped_dek, wrapAad(userId, parts.id, "dek"));
-  const privateKey = decryptAesGcm(
-    wrapKey,
-    wrapped.wrapped_private_key,
-    wrapAad(userId, parts.id, "private_key"),
-  );
-  if (dek.byteLength !== 32 || privateKey.byteLength !== 32) {
-    throw new Error("an API token wrap holds a key of the wrong size");
-  }
-  return { dek, privateKey };
+  const k = coreCall<{ dek: string; privateKey: string }>("unwrapApiTokenKeys", {
+    ...tokenArgs(parts),
+    userId,
+    wrapped_dek: wrapped.wrapped_dek,
+    wrapped_private_key: wrapped.wrapped_private_key,
+  });
+  return { dek: unb64(k.dek), privateKey: unb64(k.privateKey) };
 }
 
 function checkTokenApp(app: string): string {
@@ -157,21 +117,13 @@ export function wrapAppKeysForApiToken(
   keys: { appKey: Uint8Array; privateKey: Uint8Array },
 ): { wrapped_key: ApiTokenWrap; wrapped_private_key: ApiTokenWrap } {
   checkTokenApp(app);
-  const { wrapKey } = deriveApiTokenKeys(parts);
-  return {
-    wrapped_key: {
-      v: 1,
-      ...encryptAesGcm(wrapKey, keys.appKey, wrapAad(userId, parts.id, `app_key:${app}`)),
-    },
-    wrapped_private_key: {
-      v: 1,
-      ...encryptAesGcm(
-        wrapKey,
-        keys.privateKey,
-        wrapAad(userId, parts.id, `app_private_key:${app}`),
-      ),
-    },
-  };
+  return coreCall("wrapAppKeysForApiToken", {
+    ...tokenArgs(parts),
+    userId,
+    app,
+    appKey: b64(keys.appKey),
+    privateKey: b64(keys.privateKey),
+  });
 }
 
 /** Open one `app_keys` entry a token session returned; throws when it is not this token's or app's. */
@@ -182,19 +134,11 @@ export function unwrapApiTokenAppKeys(
   wrapped: { wrapped_key: ApiTokenWrap; wrapped_private_key: ApiTokenWrap },
 ): { appKey: Uint8Array; privateKey: Uint8Array } {
   checkTokenApp(app);
-  const { wrapKey } = deriveApiTokenKeys(parts);
-  const appKey = decryptAesGcm(
-    wrapKey,
-    wrapped.wrapped_key,
-    wrapAad(userId, parts.id, `app_key:${app}`),
-  );
-  const privateKey = decryptAesGcm(
-    wrapKey,
-    wrapped.wrapped_private_key,
-    wrapAad(userId, parts.id, `app_private_key:${app}`),
-  );
-  if (appKey.byteLength !== 32 || privateKey.byteLength !== 32) {
-    throw new Error("an API token wrap holds a key of the wrong size");
-  }
-  return { appKey, privateKey };
+  const k = coreCall<{ appKey: string; privateKey: string }>("unwrapApiTokenAppKeys", {
+    ...tokenArgs(parts),
+    userId,
+    app,
+    wraps: wrapped,
+  });
+  return { appKey: unb64(k.appKey), privateKey: unb64(k.privateKey) };
 }

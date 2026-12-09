@@ -1,0 +1,32 @@
+{
+  "name": "@atlastodo/core-wasm",
+  "version": "0.1.22",
+  "description": "The Atlas client core (crates/atlas-bridge) as WebAssembly: the crypto and protocol client-core calls, for browsers, Electron, Bun and Node",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/atlastodo/atlas/tree/main/packages/core-wasm",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/atlastodo/atlas.git",
+    "directory": "packages/core-wasm"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./node": {
+      "types": "./src/node.d.ts",
+      "default": "./src/node.js"
+    },
+    "./atlas_bridge_bg.wasm": "./pkg/atlas_bridge_bg.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "pkg"
+  ],
+  "scripts": {
+    "build": "bash ./build.sh"
+  }
+}

@@ -1,23 +1,20 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { argon2id } from "@noble/hashes/argon2.js";
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import {
   CURRENT_KDF,
   LEGACY_KDF,
   UnsupportedKdfError,
-  argon2idPortable,
+  argon2id,
   deriveAuthAndMekAsync,
   kdfForNewCredential,
   kdfFromWire,
   kdfToWire,
-  setArgon2idProvider,
   type PasswordKdf,
 } from "./kdf";
-import { bytesToHex, hexToBytes, utf8ToBytes } from "./utils";
+import { bytesToHex, utf8ToBytes } from "./utils";
 
-// The pure-JS Argon2id takes seconds per vector: on a loaded CI runner (all test jobs share it)
-// this crossed the 5s default timeout, so give the KDF room to breathe.
+// Argon2id at 64 MiB and up: give a loaded CI runner room.
 setDefaultTimeout(30_000);
 
 /**
@@ -69,8 +66,8 @@ const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
 
 describe("Argon2id vectors", () => {
   for (const v of fixture.argon2id) {
-    it(`the portable implementation reproduces ${v.name}`, async () => {
-      const out = await argon2idPortable(
+    it(`the core reproduces ${v.name}`, async () => {
+      const out = await argon2id(
         utf8ToBytes(v.password),
         utf8ToBytes(v.salt),
         { memoryKib: v.memory_kib, iterations: v.iterations, parallelism: v.parallelism },
@@ -79,20 +76,6 @@ describe("Argon2id vectors", () => {
       expect(bytesToHex(out)).toBe(v.hash);
     });
   }
-
-  it("the portable implementation reproduces RFC 9106 section 5.3", () => {
-    // The async wrapper takes no secret or associated data; the same library's sync form does.
-    const v = fixture.rfc9106_argon2id;
-    const out = argon2id(hexToBytes(v.password_hex), hexToBytes(v.salt_hex), {
-      t: v.iterations,
-      m: v.memory_kib,
-      p: v.parallelism,
-      key: hexToBytes(v.secret_hex),
-      personalization: hexToBytes(v.associated_data_hex),
-      dkLen: 32,
-    });
-    expect(bytesToHex(out)).toBe(v.hash);
-  });
 });
 
 describe("login derivation vectors", () => {
@@ -114,49 +97,6 @@ describe("login derivation vectors", () => {
     );
     expect(same("argon2id-decomposed-normalized", "argon2id-composed")).toBe(true);
     expect(same("pbkdf2-decomposed-not-normalized", "pbkdf2-composed")).toBe(false);
-  });
-});
-
-describe("the Argon2id provider seam", () => {
-  afterEach(() => setArgon2idProvider(null));
-  const v = fixture.derivations.find((d) => d.kdf_version === 2)!;
-  const kdf = kdfFromWire(v.kdf_version, v.kdf_params)!;
-
-  it("runs version 2 through a registered provider, with the normalized password", async () => {
-    const seen: string[] = [];
-    setArgon2idProvider(async (password, salt, params, keyLength) => {
-      seen.push(new TextDecoder().decode(password));
-      return argon2idPortable(password, salt, params, keyLength);
-    });
-    const derived = await deriveAuthAndMekAsync(v.password, v.salt, kdf);
-    expect(seen).toEqual([v.password.normalize("NFC")]);
-    expect(derived.authHash).toBe(v.auth_hash);
-  }, 60_000);
-
-  it("falls back to the portable implementation when the provider fails or answers short", async () => {
-    for (const provider of [
-      async () => {
-        throw new Error("no native module");
-      },
-      async () => new Uint8Array(16),
-    ]) {
-      setArgon2idProvider(provider);
-      const derived = await deriveAuthAndMekAsync(v.password, v.salt, kdf);
-      expect(derived.authHash).toBe(v.auth_hash);
-    }
-  }, 60_000);
-
-  it("never consults it for version 1", async () => {
-    let calls = 0;
-    setArgon2idProvider(async () => {
-      calls++;
-      return new Uint8Array(32);
-    });
-    await deriveAuthAndMekAsync("pw", "000102030405060708090a0b0c0d0e0f", {
-      version: 1,
-      iterations: 1000,
-    });
-    expect(calls).toBe(0);
   });
 });
 

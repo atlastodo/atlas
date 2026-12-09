@@ -69,7 +69,8 @@ describe("pq_vectors.json", () => {
     const k = ml_dsa65.keygen(hexToBytes(v.mldsa65.seed));
     expect(bytesToHex(k.publicKey)).toBe(v.mldsa65.public_key);
     const msg = hexToBytes(v.mldsa65.message);
-    expect(bytesToHex(mlDsaSign(k.secretKey, msg, true))).toBe(v.mldsa65.signature);
+    // The core signs from the seed; noble's keygen above checks the key independently.
+    expect(bytesToHex(mlDsaSign(hexToBytes(v.mldsa65.seed), msg, true))).toBe(v.mldsa65.signature);
     expect(mlDsaVerify(v.mldsa65.public_key, hexToBytes(v.mldsa65.signature), msg)).toBe(true);
     const bad = hexToBytes(v.mldsa65.signature);
     bad[10]! ^= 1;

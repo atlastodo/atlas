@@ -99,7 +99,8 @@ jobs:
             echo "rust=$(has "$rust|^manifests/|^test-vectors/")"
             echo "nix=$(has "$nix")"
             echo "lint_ts=$(lints)"
-            echo "test_ts=$(has "$shared|^scripts/(build|pack|smoke)-core-packages?\.")"
+            # The core the packages run on: crates/atlas-bridge over atlas-client.
+            echo "test_ts=$(has "$shared|^crates/atlas-(bridge|client|core)/|^Cargo\.lock$|^rust-toolchain\.toml$|^scripts/(build|pack|smoke)-core-packages?\.")"
             echo "deps=$(has "$deps")"
           } >>"$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
@@ -269,8 +270,35 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
+      # packages/core-wasm: crates/atlas-bridge built to WebAssembly, which client-core and the SDK
+      # run their crypto on. wasm-bindgen-cli must match the wasm-bindgen crate (Cargo.lock).
+      - name: Install Rust (rust-toolchain.toml) with the wasm32 target
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: wasm-bindgen@0.2.130
+          fallback: none
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get install -y --no-install-recommends binaryen
+      # packages/core-native: the core per Android ABI, with the runner's NDK.
+      - name: Install the Android Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-ndk
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
       - run: bun install --frozen-lockfile
       # Each package's `test` script: `bun test`, every file in a fresh global (`--parallel`).
+      - name: core-wasm
+        working-directory: packages/core-wasm
+        run: bun run build
+      - name: core-native
+        working-directory: packages/core-native
+        run: bun run build
       - name: client-core
         working-directory: packages/client-core
         run: bun run test

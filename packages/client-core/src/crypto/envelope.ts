@@ -1,6 +1,7 @@
-import { encryptAesGcm, decryptAesGcm, type EncryptedPayload } from "./aes";
+import { b64, coreCall, unb64 } from "../core";
+import type { EncryptedPayload } from "./aes";
 import { keyScopeLabel, type KeyScope } from "./field";
-import { randomBytes, utf8ToBytes } from "./utils";
+import { randomBytes } from "./utils";
 
 export function generateDek(): Uint8Array {
   return randomBytes(32);
@@ -15,11 +16,16 @@ export function generatePek(): Uint8Array {
  * AES-256-GCM.
  */
 export function wrapKey(targetKey: Uint8Array, wrappingKey: Uint8Array): EncryptedPayload {
-  return encryptAesGcm(wrappingKey, targetKey);
+  return coreCall("wrapKey", { target: b64(targetKey), wrappingKey: b64(wrappingKey) });
 }
 
 export function unwrapKey(wrapped: EncryptedPayload, wrappingKey: Uint8Array): Uint8Array {
-  return decryptAesGcm(wrappingKey, wrapped);
+  return unb64(
+    coreCall("unwrapKey", {
+      wrapped: { iv: wrapped.iv, ct: wrapped.ct },
+      wrappingKey: b64(wrappingKey),
+    }),
+  );
 }
 
 export interface WrappedProjectKey {
@@ -27,9 +33,6 @@ export interface WrappedProjectKey {
   iv: string;
   ct: string;
 }
-
-const projectKeyAad = (projectId: string) =>
-  utf8ToBytes(JSON.stringify(["atlas-pek-wrap", 2, projectId]));
 
 /**
  * Wrap `pek` under the DEK with `projectId` as associated data, so the server cannot hand one
@@ -40,7 +43,7 @@ export function wrapProjectKey(
   dek: Uint8Array,
   projectId: string,
 ): WrappedProjectKey {
-  return { v: 2, ...encryptAesGcm(dek, pek, projectKeyAad(projectId)) };
+  return coreCall("wrapProjectKey", { pek: b64(pek), dek: b64(dek), projectId });
 }
 
 /**
@@ -52,8 +55,13 @@ export function unwrapProjectKey(
   dek: Uint8Array,
   projectId: string,
 ): Uint8Array {
-  if (wrapped.v === 2) return decryptAesGcm(dek, wrapped, projectKeyAad(projectId));
-  return decryptAesGcm(dek, wrapped);
+  return unb64(
+    coreCall("unwrapProjectKey", {
+      wrapped: { v: wrapped.v, iv: wrapped.iv, ct: wrapped.ct },
+      dek: b64(dek),
+      projectId,
+    }),
+  );
 }
 
 /**
@@ -73,9 +81,6 @@ export type AttachmentKeyPayload = WrappedAttachmentKey | EncryptedPayload;
  * The associated data of a wrapped attachment key: attachment id, scope and wrapping key id. A
  * copied `wrapped_key` does not open on another attachment.
  */
-const attachmentKeyAad = (attachmentId: string, scope: KeyScope, kid: string) =>
-  utf8ToBytes(JSON.stringify(["atlas-attachment-key", 2, attachmentId, keyScopeLabel(scope), kid]));
-
 export function wrapAttachmentKey(
   aek: Uint8Array,
   key: Uint8Array,
@@ -83,7 +88,13 @@ export function wrapAttachmentKey(
   scope: KeyScope,
   attachmentId: string,
 ): WrappedAttachmentKey {
-  return { v: 2, kid, ...encryptAesGcm(key, aek, attachmentKeyAad(attachmentId, scope, kid)) };
+  return coreCall("wrapAttachmentKey", {
+    aek: b64(aek),
+    key: b64(key),
+    kid,
+    scope: keyScopeLabel(scope),
+    attachmentId,
+  });
 }
 
 /**
@@ -96,7 +107,14 @@ export function unwrapAttachmentKey(
   scope: KeyScope,
   attachmentId: string,
 ): Uint8Array {
-  return decryptAesGcm(key, wrapped, attachmentKeyAad(attachmentId, scope, wrapped.kid));
+  return unb64(
+    coreCall("unwrapAttachmentKey", {
+      wrapped,
+      key: b64(key),
+      scope: keyScopeLabel(scope),
+      attachmentId,
+    }),
+  );
 }
 
 /**

@@ -6,11 +6,7 @@
  * - 2: Argon2id (RFC 9106, 0x13) over the NFC-normalized password, so differently composed
  *   accents derive the same key. Version 1 cannot normalize without locking such passwords out.
  */
-import { argon2idAsync } from "@noble/hashes/argon2.js";
-import { pbkdf2 } from "@noble/hashes/pbkdf2.js";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from "./utils";
+import { b64, CoreError, coreCall, coreCallAsync, unb64 } from "../core";
 
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 
@@ -45,16 +41,6 @@ export const CURRENT_KDF: Argon2idKdf = Object.freeze({
   parallelism: 1,
 });
 
-/**
- * Accepted server parameters, inclusive. The floor is {@link CURRENT_KDF}: weaker ones would let a
- * malicious server collect a cheaply brute-forceable credential. The ceiling spares phones.
- */
-const ARGON2ID_BOUNDS = {
-  memoryKib: [65_536, 262_144],
-  iterations: [3, 10],
-  parallelism: [1, 4],
-} as const;
-
 export class UnsupportedKdfError extends Error {
   constructor(detail: string) {
     super(`unsupported password KDF: ${detail}`);
@@ -69,45 +55,31 @@ export interface KdfWire {
 
 /** `null` for a server predating per-account KDFs. Throws {@link UnsupportedKdfError} on unknown or out-of-bounds values. */
 export function kdfFromWire(version: unknown, params: unknown): PasswordKdf | null {
-  if (version === undefined || version === null) {
-    if (params === undefined || params === null) return null;
-    throw new UnsupportedKdfError("kdf_params without kdf_version");
-  }
-  if (typeof params !== "object" || params === null || Array.isArray(params)) {
-    throw new UnsupportedKdfError(`version ${String(version)} without kdf_params`);
-  }
-  const fields = params as Record<string, unknown>;
-  const names = Object.keys(fields).sort().join(",");
-  const int = (name: string): number => {
-    const value = fields[name];
-    if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-      throw new UnsupportedKdfError(`${name} is not an integer`);
+  let wire: KdfWire | null;
+  try {
+    wire = coreCall<KdfWire | null>("kdfFromWire", { kdf_version: version, kdf_params: params });
+  } catch (e) {
+    if (e instanceof CoreError) {
+      throw new UnsupportedKdfError(e.message.replace(/^unsupported password KDF: /, ""));
     }
-    return value;
+    throw e;
+  }
+  return wire && kdfOfWire(wire);
+}
+
+function kdfOfWire(w: KdfWire): PasswordKdf {
+  const p = w.kdf_params;
+  if (w.kdf_version === 1) {
+    return p.iterations === LEGACY_KDF.iterations
+      ? LEGACY_KDF
+      : { version: 1, iterations: p.iterations! };
+  }
+  return {
+    version: 2,
+    memoryKib: p.memory_kib!,
+    iterations: p.iterations!,
+    parallelism: p.parallelism!,
   };
-  const bounded = (name: string, [min, max]: readonly [number, number]): number => {
-    const value = int(name);
-    if (value < min || value > max) throw new UnsupportedKdfError(`${name} ${value} out of bounds`);
-    return value;
-  };
-  if (version === 1) {
-    if (names !== "iterations" || int("iterations") !== DEFAULT_PBKDF2_ITERATIONS) {
-      throw new UnsupportedKdfError("version 1 parameters");
-    }
-    return LEGACY_KDF;
-  }
-  if (version === 2) {
-    if (names !== "iterations,memory_kib,parallelism") {
-      throw new UnsupportedKdfError("version 2 parameters");
-    }
-    return {
-      version: 2,
-      memoryKib: bounded("memory_kib", ARGON2ID_BOUNDS.memoryKib),
-      iterations: bounded("iterations", ARGON2ID_BOUNDS.iterations),
-      parallelism: bounded("parallelism", ARGON2ID_BOUNDS.parallelism),
-    };
-  }
-  throw new UnsupportedKdfError(`version ${String(version)}`);
 }
 
 export function kdfToWire(kdf: PasswordKdf): KdfWire {
@@ -144,148 +116,57 @@ export interface DerivedKeys {
 }
 
 export function generateSalt(): string {
-  return bytesToHex(randomBytes(16));
+  return coreCall("generateSalt");
 }
 
 /**
- * Version 1 in synchronous pure JS: seconds-slow on a phone and it blocks the JS thread. Prefer
- * {@link deriveAuthAndMekAsync}.
+ * The master key of a password (PBKDF2 for version 1, Argon2id over the NFC form for version 2),
+ * then the auth hash and MEK: run by the client core, off the JS thread where the host can.
  */
-export function deriveAuthAndMek(
-  password: string,
-  saltHex: string,
-  iterations: number = DEFAULT_PBKDF2_ITERATIONS,
-): DerivedKeys {
-  const salt = hexToBytes(saltHex);
-  const masterKey = pbkdf2(sha256, password, salt, { c: iterations, dkLen: 32 });
-  return expandDerivedKeys(masterKey);
-}
-
-/** Platform hook; must match the pure-JS output byte for byte, or the account becomes unloggable. */
-export type Pbkdf2Provider = (
-  password: Uint8Array,
-  salt: Uint8Array,
-  iterations: number,
-  keyLength: number,
-) => Promise<Uint8Array>;
-
-let pbkdf2Provider: Pbkdf2Provider | null = null;
-
-export function setPbkdf2Provider(provider: Pbkdf2Provider | null): void {
-  pbkdf2Provider = provider;
-}
-
-export type Argon2idParams = Omit<Argon2idKdf, "version">;
-
-/** Platform hook (type 2, 0x13, no secret or AD); must match {@link argon2idPortable} byte for byte. */
-export type Argon2idProvider = (
-  password: Uint8Array,
-  salt: Uint8Array,
-  params: Argon2idParams,
-  keyLength: number,
-) => Promise<Uint8Array>;
-
-let argon2idProvider: Argon2idProvider | null = null;
-
-export function setArgon2idProvider(provider: Argon2idProvider | null): void {
-  argon2idProvider = provider;
-}
-
-/**
- * Argon2id in pure JS (@noble/hashes) where no provider is registered (iOS, tests). Very slow on
- * Hermes; the async variant yields to the event loop between chunks.
- */
-export function argon2idPortable(
-  password: Uint8Array,
-  salt: Uint8Array,
-  params: Argon2idParams,
-  keyLength: number,
-): Promise<Uint8Array> {
-  return argon2idAsync(password, salt, {
-    t: params.iterations,
-    m: params.memoryKib,
-    p: params.parallelism,
-    dkLen: keyLength,
-  });
-}
-
-/** A provider that throws falls back to portable: slow beats none. */
 export async function deriveAuthAndMekAsync(
   password: string,
   saltHex: string,
   kdf: PasswordKdf,
 ): Promise<DerivedKeys> {
-  const salt = hexToBytes(saltHex);
-  const masterKey =
-    kdf.version === 1
-      ? await pbkdf2MasterKey(utf8ToBytes(password), salt, kdf.iterations)
-      : await argon2idMasterKey(utf8ToBytes(password.normalize("NFC")), salt, kdf);
-  return expandDerivedKeys(masterKey);
+  const k = await coreCallAsync<{ authHash: string; mek: string }>("deriveAuthAndMek", {
+    password,
+    salt: saltHex,
+    kdf: kdfToWire(kdf),
+  });
+  return { authHash: k.authHash, mek: unb64(k.mek) };
 }
 
-async function pbkdf2MasterKey(
-  passwordBytes: Uint8Array,
+/** {@link deriveAuthAndMekAsync} for version 1, on the calling thread. */
+export function deriveAuthAndMek(
+  password: string,
+  saltHex: string,
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS,
+): DerivedKeys {
+  const k = coreCall<{ authHash: string; mek: string }>("deriveAuthAndMek", {
+    password,
+    salt: saltHex,
+    kdf: { kdf_version: 1, kdf_params: { iterations } },
+  });
+  return { authHash: k.authHash, mek: unb64(k.mek) };
+}
+
+export type Argon2idParams = Omit<Argon2idKdf, "version">;
+
+/** Argon2id (type 2, 0x13, no secret or associated data), run by the client core. */
+export async function argon2id(
+  password: Uint8Array,
   salt: Uint8Array,
-  iterations: number,
+  params: Argon2idParams,
+  keyLength: number,
 ): Promise<Uint8Array> {
-  if (pbkdf2Provider) {
-    try {
-      return await pbkdf2Provider(passwordBytes, salt, iterations, 32);
-    } catch (err) {
-      console.warn("[atlas-kdf] native PBKDF2 failed, falling back to pure JS:", err);
-      return pbkdf2(sha256, passwordBytes, salt, { c: iterations, dkLen: 32 });
-    }
-  }
-  const subtle = webCryptoSubtle();
-  if (subtle) {
-    // `as BufferSource`: our buffers are never SharedArrayBuffer-backed, but TS 5.7+
-    // `Uint8Array<ArrayBufferLike>` is not assignable to the DOM's `BufferSource`.
-    const key = await subtle.importKey("raw", passwordBytes as BufferSource, "PBKDF2", false, [
-      "deriveBits",
-    ]);
-    const bits = await subtle.deriveBits(
-      { name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations },
-      key,
-      32 * 8,
-    );
-    return new Uint8Array(bits);
-  }
-  // No WebCrypto (plain-HTTP web on a non-localhost origin, or an engine without subtle).
-  return pbkdf2(sha256, passwordBytes, salt, { c: iterations, dkLen: 32 });
-}
-
-async function argon2idMasterKey(
-  passwordBytes: Uint8Array,
-  salt: Uint8Array,
-  kdf: Argon2idKdf,
-): Promise<Uint8Array> {
-  const params: Argon2idParams = {
-    memoryKib: kdf.memoryKib,
-    iterations: kdf.iterations,
-    parallelism: kdf.parallelism,
-  };
-  if (argon2idProvider) {
-    try {
-      const key = await argon2idProvider(passwordBytes, salt, params, 32);
-      if (key.length === 32) return key;
-      throw new Error(`Argon2id returned ${key.length} bytes`);
-    } catch (err) {
-      console.warn("[atlas-kdf] platform Argon2id failed, falling back to pure JS:", err);
-    }
-  }
-  return argon2idPortable(passwordBytes, salt, params, 32);
-}
-
-function expandDerivedKeys(masterKey: Uint8Array): DerivedKeys {
-  const authHashBytes = hkdf(sha256, masterKey, undefined, utf8ToBytes("atlas-auth-v1"), 32);
-  const mek = hkdf(sha256, masterKey, undefined, utf8ToBytes("atlas-mek-v1"), 32);
-  return {
-    authHash: bytesToHex(authHashBytes),
-    mek,
-  };
-}
-
-function webCryptoSubtle(): SubtleCrypto | null {
-  const c = globalThis.crypto as Crypto | undefined;
-  return c && typeof c.subtle?.deriveBits === "function" ? c.subtle : null;
+  return unb64(
+    await coreCallAsync("argon2id", {
+      password: b64(password),
+      salt: b64(salt),
+      memoryKib: params.memoryKib,
+      iterations: params.iterations,
+      parallelism: params.parallelism,
+      length: keyLength,
+    }),
+  );
 }

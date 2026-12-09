@@ -12,24 +12,30 @@
       "name": "@atlastodo/client-core",
       "version": "0.1.22",
       "dependencies": {
-        "@noble/ciphers": "^2.4.0",
-        "@noble/curves": "^2.4.0",
         "@noble/hashes": "^2.4.0",
-        "@noble/post-quantum": "^0.7.1",
-        "@scure/bip39": "^2.4.0",
       },
       "devDependencies": {
+        "@atlastodo/core-wasm": "workspace:*",
+        "@noble/ciphers": "^2.4.0",
+        "@noble/curves": "^2.4.0",
+        "@noble/post-quantum": "^0.7.1",
+        "@scure/bip39": "^2.4.0",
         "@types/node": "^26.6.6",
         "bun-types": "^1.4.4",
         "fake-indexeddb": "^6.2.8",
         "typescript": "^7.0.2",
       },
     },
+    "packages/core-wasm": {
+      "name": "@atlastodo/core-wasm",
+      "version": "0.1.22",
+    },
     "packages/sdk": {
       "name": "@atlastodo/sdk",
       "version": "0.1.22",
       "dependencies": {
         "@atlastodo/client-core": "workspace:*",
+        "@atlastodo/core-wasm": "workspace:*",
       },
       "devDependencies": {
         "@types/node": "^26.6.6",
@@ -40,6 +46,8 @@
   },
   "packages": {
     "@atlastodo/client-core": ["@atlastodo/client-core@workspace:packages/client-core"],
+
+    "@atlastodo/core-wasm": ["@atlastodo/core-wasm@workspace:packages/core-wasm"],
 
     "@atlastodo/sdk": ["@atlastodo/sdk@workspace:packages/sdk"],
 

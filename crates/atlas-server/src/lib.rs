@@ -296,7 +296,7 @@ async fn static_fallback_handler(
             let headers = response.headers_mut();
 
             // Scripts get no 'unsafe-inline'; styles keep it for react-native-web's runtime
-            // injection. 'wasm-unsafe-eval' lets the bundle compile its Argon2id WebAssembly
+            // injection. 'wasm-unsafe-eval' lets the bundle compile the client core's WebAssembly
             // and allows no JavaScript eval.
             headers.insert(
                 "Content-Security-Policy",

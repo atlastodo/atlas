@@ -1,8 +1,9 @@
-import { x25519 } from "@noble/curves/ed25519.js";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { encryptAesGcm, decryptAesGcm, type EncryptedPayload } from "./aes";
-import { bytesToHex, hexToBytes, utf8ToBytes } from "./utils";
+/**
+ * X25519 keypairs and sealed keys (ephemeral X25519, HKDF-SHA256 'atlas-seal-v1', AES-256-GCM),
+ * run by the client core.
+ */
+import { b64, coreCall, unb64 } from "../core";
+import type { EncryptedPayload } from "./aes";
 
 export interface UserKeypair {
   publicKey: string;
@@ -15,39 +16,23 @@ export interface SealedKey {
 }
 
 export function generateUserKeypair(): UserKeypair {
-  const { secretKey, publicKey } = x25519.keygen();
-  return {
-    publicKey: bytesToHex(publicKey),
-    secretKey,
-  };
+  const k = coreCall<{ publicKey: string; secretKey: string }>("generateX25519Keypair");
+  return { publicKey: k.publicKey, secretKey: unb64(k.secretKey) };
 }
 
 export function getPublicKey(secretKey: Uint8Array): string {
-  return bytesToHex(x25519.getPublicKey(secretKey));
+  return coreCall("x25519PublicKey", { secretKey: b64(secretKey) });
 }
 
-/**
- * Seals a symmetric key (e.g. a PEK) to a recipient's public key via ephemeral X25519 ECDH and
- * AES-256-GCM.
- */
 export function sealKey(targetKey: Uint8Array, recipientPublicKeyHex: string): SealedKey {
-  const ephemeral = x25519.keygen();
-  const recipientPub = hexToBytes(recipientPublicKeyHex);
-  const sharedSecret = x25519.getSharedSecret(ephemeral.secretKey, recipientPub);
-
-  const aesKey = hkdf(sha256, sharedSecret, undefined, utf8ToBytes("atlas-seal-v1"), 32);
-  const encryptedKey = encryptAesGcm(aesKey, targetKey);
-
-  return {
-    ephemeralPublicKey: bytesToHex(ephemeral.publicKey),
-    encryptedKey,
-  };
+  return coreCall("sealKey", { target: b64(targetKey), recipientPublicKey: recipientPublicKeyHex });
 }
 
 export function unsealKey(sealed: SealedKey, recipientSecretKey: Uint8Array): Uint8Array {
-  const ephemeralPub = hexToBytes(sealed.ephemeralPublicKey);
-  const sharedSecret = x25519.getSharedSecret(recipientSecretKey, ephemeralPub);
-
-  const aesKey = hkdf(sha256, sharedSecret, undefined, utf8ToBytes("atlas-seal-v1"), 32);
-  return decryptAesGcm(aesKey, sealed.encryptedKey);
+  return unb64(
+    coreCall("unsealKey", {
+      sealed: { ephemeralPublicKey: sealed.ephemeralPublicKey, encryptedKey: sealed.encryptedKey },
+      secretKey: b64(recipientSecretKey),
+    }),
+  );
 }

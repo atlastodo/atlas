@@ -1,21 +1,15 @@
-import { sha256 } from "@noble/hashes/sha2.js";
+import { b64, coreCall } from "../core";
 import { signingPublicKey } from "./identity";
 import { derivePqIdentity, type PqIdentity } from "./pq";
-import { bytesToHex, utf8ToBytes } from "./utils";
 
 export const DEK_KEY_ID = "dek";
-
-const KEY_ID_DOMAIN = utf8ToBytes("atlas-pek-id-v1");
 
 /**
  * The non-secret fingerprint of a project key: hex of the first 16 bytes of
  * SHA-256("atlas-pek-id-v1" || PEK). The server stores and names canonical keys by it.
  */
 export function projectKeyId(pek: Uint8Array): string {
-  const input = new Uint8Array(KEY_ID_DOMAIN.length + pek.length);
-  input.set(KEY_ID_DOMAIN, 0);
-  input.set(pek, KEY_ID_DOMAIN.length);
-  return bytesToHex(sha256(input).subarray(0, 16));
+  return coreCall("projectKeyId", { pek: b64(pek) });
 }
 
 /**

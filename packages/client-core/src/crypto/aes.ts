@@ -1,5 +1,5 @@
-import { gcm } from "@noble/ciphers/aes.js";
-import { base64ToBytes, bytesToBase64, bytesToUtf8, randomBytes, utf8ToBytes } from "./utils";
+import { b64, coreCall, unb64 } from "../core";
+import { bytesToUtf8, utf8ToBytes } from "./utils";
 
 export interface EncryptedPayload {
   iv: string;
@@ -18,15 +18,8 @@ export function encryptAesGcm(
   if (key.byteLength !== 32) {
     throw new Error(`AES-256 key must be 32 bytes, got ${key.byteLength}`);
   }
-  const iv = randomBytes(12);
   const data = typeof plaintext === "string" ? utf8ToBytes(plaintext) : plaintext;
-  const cipher = gcm(key, iv, aad);
-  const ciphertextWithTag = cipher.encrypt(data);
-
-  return {
-    iv: bytesToBase64(iv),
-    ct: bytesToBase64(ciphertextWithTag),
-  };
+  return coreCall("encryptAesGcm", { key: b64(key), data: b64(data), aad: aad && b64(aad) });
 }
 
 export function decryptAesGcm(
@@ -37,19 +30,19 @@ export function decryptAesGcm(
   if (key.byteLength !== 32) {
     throw new Error(`AES-256 key must be 32 bytes, got ${key.byteLength}`);
   }
-  const iv = base64ToBytes(payload.iv);
-  const ciphertextWithTag = base64ToBytes(payload.ct);
-  const cipher = gcm(key, iv, aad);
-  return cipher.decrypt(ciphertextWithTag);
+  return unb64(
+    coreCall("decryptAesGcm", {
+      key: b64(key),
+      payload: { iv: payload.iv, ct: payload.ct },
+      aad: aad && b64(aad),
+    }),
+  );
 }
 
 export function encryptJson(key: Uint8Array, data: unknown): EncryptedPayload {
-  const jsonStr = JSON.stringify(data);
-  return encryptAesGcm(key, jsonStr);
+  return encryptAesGcm(key, JSON.stringify(data));
 }
 
 export function decryptJson<T = unknown>(key: Uint8Array, payload: EncryptedPayload): T {
-  const decryptedBytes = decryptAesGcm(key, payload);
-  const jsonStr = bytesToUtf8(decryptedBytes);
-  return JSON.parse(jsonStr) as T;
+  return JSON.parse(bytesToUtf8(decryptAesGcm(key, payload))) as T;
 }

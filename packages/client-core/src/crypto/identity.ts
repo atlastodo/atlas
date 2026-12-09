@@ -9,19 +9,9 @@
  *   so both members see the same 60 digits.
  */
 
-import { ed25519 } from "@noble/curves/ed25519.js";
-import { sha512 } from "@noble/hashes/sha2.js";
-import { decryptAesGcm, encryptAesGcm } from "./aes";
-import { sealKey, type SealedKey } from "./asym";
-import {
-  HYBRID_SIGNATURE_BYTES,
-  isPqSealedKey,
-  mlDsaSign,
-  mlDsaVerify,
-  sealKeyPq,
-  type PqSealedKey,
-} from "./pq";
-import { base64ToBytes, bytesToHex, hexToBytes, utf8ToBytes } from "./utils";
+import { b64, coreCall, unb64 } from "../core";
+import type { SealedKey } from "./asym";
+import type { PqSealedKey } from "./pq";
 
 export interface SigningKeypair {
   publicKey: string;
@@ -35,19 +25,16 @@ export interface WrappedSigningKey {
 }
 
 export function generateSigningKeypair(): SigningKeypair {
-  const { secretKey, publicKey } = ed25519.keygen();
-  return { publicKey: bytesToHex(publicKey), secretKey };
+  const k = coreCall<{ publicKey: string; secretKey: string }>("generateSigningKeypair");
+  return { publicKey: k.publicKey, secretKey: unb64(k.secretKey) };
 }
 
 export function signingPublicKey(secretKey: Uint8Array): string {
-  return bytesToHex(ed25519.getPublicKey(secretKey));
+  return coreCall("signingPublicKey", { secretKey: b64(secretKey) });
 }
 
-const signingWrapAad = (publicKey: string) =>
-  utf8ToBytes(JSON.stringify(["atlas-signing-key-wrap", 1, publicKey.toLowerCase()]));
-
 export function wrapSigningKey(secretKey: Uint8Array, dek: Uint8Array): WrappedSigningKey {
-  return { v: 1, ...encryptAesGcm(dek, secretKey, signingWrapAad(signingPublicKey(secretKey))) };
+  return coreCall("wrapSigningKey", { secretKey: b64(secretKey), dek: b64(dek) });
 }
 
 /**
@@ -59,12 +46,13 @@ export function unwrapSigningKey(
   dek: Uint8Array,
   publicKey: string,
 ): Uint8Array {
-  const secretKey = decryptAesGcm(dek, wrapped, signingWrapAad(publicKey));
-  if (secretKey.byteLength !== 32) throw new Error("the signing key is not 32 bytes");
-  if (signingPublicKey(secretKey) !== publicKey.toLowerCase()) {
-    throw new Error("the stored signing key does not match the published one");
-  }
-  return secretKey;
+  return unb64(
+    coreCall("unwrapSigningKey", {
+      wrapped: { iv: wrapped.iv, ct: wrapped.ct },
+      dek: b64(dek),
+      publicKey,
+    }),
+  );
 }
 
 export interface DeliveryFields {
@@ -74,47 +62,24 @@ export interface DeliveryFields {
   sealed: SealedKey | PqSealedKey;
 }
 
-const DELIVERY_DOMAIN = "atlas-key-delivery-v1";
-const DELIVERY_DOMAIN_V2 = "atlas-key-delivery-v2";
-
-function lengthPrefixed(parts: Uint8Array[]): Uint8Array {
-  const total = parts.reduce((n, p) => n + 4 + p.length, 0);
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer);
-  let at = 0;
-  for (const part of parts) {
-    view.setUint32(at, part.length);
-    out.set(part, at + 4);
-    at += 4 + part.length;
-  }
-  return out;
-}
-
 /**
  * The signed bytes: each field length-prefixed (u32 big-endian) so no two deliveries encode alike;
  * ids lowercased; the sealed key as bytes, not JSON. Version 1 (Ed25519 alone) covers only an
  * X25519 seal; version 2 (hybrid) names the seal's form, so neither can pass for the other.
  */
+const deliveryArgs = (f: DeliveryFields) => ({
+  projectId: f.projectId,
+  recipientId: f.recipientId,
+  keyId: f.keyId,
+  sealed: f.sealed,
+});
+
 export function deliveryMessage(fields: DeliveryFields, version: 1 | 2 = 1): Uint8Array {
-  const head = [
-    utf8ToBytes(fields.projectId.toLowerCase()),
-    utf8ToBytes(fields.recipientId.toLowerCase()),
-    utf8ToBytes(fields.keyId),
-  ];
-  const { sealed } = fields;
-  const body = isPqSealedKey(sealed)
-    ? [utf8ToBytes("xwing"), hexToBytes(sealed.encapsulated.toLowerCase())]
-    : [utf8ToBytes("x25519"), hexToBytes(sealed.ephemeralPublicKey)];
-  const box = [base64ToBytes(sealed.encryptedKey.iv), base64ToBytes(sealed.encryptedKey.ct)];
-  if (version === 1) {
-    if (isPqSealedKey(sealed)) throw new Error("a version 1 delivery is sealed with X25519");
-    return lengthPrefixed([utf8ToBytes(DELIVERY_DOMAIN), ...head, body[1]!, ...box]);
-  }
-  return lengthPrefixed([utf8ToBytes(DELIVERY_DOMAIN_V2), ...head, ...body, ...box]);
+  return unb64(coreCall("deliveryMessage", { ...deliveryArgs(fields), version }));
 }
 
 export function signDelivery(secretKey: Uint8Array, fields: DeliveryFields): string {
-  return bytesToHex(ed25519.sign(deliveryMessage(fields, 1), secretKey));
+  return coreCall("signDelivery", { ...deliveryArgs(fields), secretKey: b64(secretKey) });
 }
 
 /**
@@ -127,11 +92,12 @@ export function signDeliveryHybrid(
   fields: DeliveryFields,
   deterministic = false,
 ): string {
-  const message = deliveryMessage(fields, 2);
-  const out = new Uint8Array(HYBRID_SIGNATURE_BYTES);
-  out.set(ed25519.sign(message, secretKey), 0);
-  out.set(mlDsaSign(pqSecretKey, message, deterministic), 64);
-  return bytesToHex(out);
+  return coreCall("signDeliveryHybrid", {
+    ...deliveryArgs(fields),
+    secretKey: b64(secretKey),
+    pqSeed: b64(pqSecretKey),
+    deterministic,
+  });
 }
 
 /** Version 1 only: an Ed25519 signature over an X25519 delivery. */
@@ -141,8 +107,7 @@ export function verifyDelivery(
   fields: DeliveryFields,
 ): boolean {
   try {
-    if (isPqSealedKey(fields.sealed) || signature.length !== 128) return false;
-    return ed25519.verify(hexToBytes(signature), deliveryMessage(fields, 1), hexToBytes(publicKey));
+    return coreCall("verifyDelivery", { ...deliveryArgs(fields), publicKey, signature });
   } catch {
     return false;
   }
@@ -158,15 +123,13 @@ export function verifyDeliveryFrom(
   signature: string,
   fields: DeliveryFields,
 ): boolean {
-  if (!signer.pqSigningKey) return verifyDelivery(signer.signingKey, signature, fields);
   try {
-    const bytes = hexToBytes(signature);
-    if (bytes.length !== HYBRID_SIGNATURE_BYTES) return false;
-    const message = deliveryMessage(fields, 2);
-    return (
-      ed25519.verify(bytes.subarray(0, 64), message, hexToBytes(signer.signingKey)) &&
-      mlDsaVerify(signer.pqSigningKey, bytes.subarray(64), message)
-    );
+    return coreCall("verifyDeliveryFrom", {
+      ...deliveryArgs(fields),
+      signingKey: signer.signingKey,
+      pqSigningKey: signer.pqSigningKey ?? null,
+      signature,
+    });
   } catch {
     return false;
   }
@@ -191,19 +154,16 @@ export function sealDelivery(
     pqSigningKey?: Uint8Array | null;
   },
 ): { sealed: SealedKey | PqSealedKey; signature: string } {
-  const sealed = opts.recipientKemPublicKey
-    ? sealKeyPq(pek, opts.recipientKemPublicKey)
-    : sealKey(pek, opts.recipientPublicKey);
-  const fields = {
+  return coreCall("sealDelivery", {
+    pek: b64(pek),
     projectId: opts.projectId,
     recipientId: opts.recipientId,
     keyId: opts.keyId,
-    sealed,
-  };
-  const signature = opts.pqSigningKey
-    ? signDeliveryHybrid(opts.signingKey, opts.pqSigningKey, fields)
-    : signDelivery(opts.signingKey, fields);
-  return { sealed, signature };
+    recipientPublicKey: opts.recipientPublicKey,
+    recipientKemPublicKey: opts.recipientKemPublicKey ?? null,
+    signingKey: b64(opts.signingKey),
+    pqSeed: opts.pqSigningKey ? b64(opts.pqSigningKey) : null,
+  });
 }
 
 export interface IdentityKeys {
@@ -214,46 +174,12 @@ export interface IdentityKeys {
   pqFingerprint?: string | null;
 }
 
-const SAFETY_NUMBER_VERSION = new Uint8Array([0, 1]);
-const SAFETY_NUMBER_VERSION_PQ = new Uint8Array([0, 2]);
-const SAFETY_NUMBER_ITERATIONS = 5200;
-
-function fingerprintDigits(side: IdentityKeys): string {
-  // Version 2 adds the post-quantum fingerprint, so a swapped X-Wing or ML-DSA key shows too.
-  const pq = side.pqFingerprint ? hexToBytes(side.pqFingerprint) : null;
-  const version = pq ? SAFETY_NUMBER_VERSION_PQ : SAFETY_NUMBER_VERSION;
-  const keys = new Uint8Array(pq ? 96 : 64);
-  keys.set(hexToBytes(side.publicKey), 0);
-  keys.set(hexToBytes(side.signingKey), 32);
-  if (pq) keys.set(pq, 64);
-  const id = utf8ToBytes(side.userId.toLowerCase());
-  const first = new Uint8Array(version.length + keys.length + id.length);
-  first.set(version, 0);
-  first.set(keys, version.length);
-  first.set(id, version.length + keys.length);
-  let hash = sha512(first);
-  const round = new Uint8Array(hash.length + keys.length);
-  for (let i = 0; i < SAFETY_NUMBER_ITERATIONS; i++) {
-    round.set(hash, 0);
-    round.set(keys, hash.length);
-    hash = sha512(round);
-  }
-  let digits = "";
-  for (let chunk = 0; chunk < 6; chunk++) {
-    let n = 0;
-    for (let b = 0; b < 5; b++) n = n * 256 + hash[chunk * 5 + b]!;
-    digits += String(n % 100000).padStart(5, "0");
-  }
-  return digits;
-}
-
 /**
  * The safety number of two accounts: 60 digits, the same from either side; changes with either
  * account's X25519, Ed25519 or (version 2) post-quantum keys.
  */
 export function safetyNumber(a: IdentityKeys, b: IdentityKeys): string {
-  const sides = [fingerprintDigits(a), fingerprintDigits(b)].sort();
-  return sides.join("");
+  return coreCall("safetyNumber", { a, b });
 }
 
 export function safetyNumberGroups(number: string): string[] {

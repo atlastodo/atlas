@@ -51,6 +51,14 @@ in
     version = (lib.importTOML ./rust-toolchain.toml).toolchain.channel;
     # rust-src lets rust-analyzer/RustRover resolve the stdlib.
     components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "rust-src" ];
+    # The client core (crates/atlas-bridge) also builds to WebAssembly for packages/core-wasm, and,
+    # with the opt-in Android SDK (`{ android.enable = true; }` in devenv.local.nix), for the
+    # Android ABIs of packages/core-native.
+    targets = [ "wasm32-unknown-unknown" ] ++ lib.optionals config.android.enable [
+      "aarch64-linux-android"
+      "armv7-linux-androideabi"
+      "x86_64-linux-android"
+    ];
   };
 
   languages.javascript = {
@@ -100,6 +108,14 @@ in
     pkg-config
     # Container tooling
     docker-compose
+    # packages/core-wasm: the bindings generator at the wasm-bindgen crate's version (Cargo.lock),
+    # wasm-opt, and the linker the wasm32 target uses.
+    wasm-bindgen-cli_0_2_130
+    binaryen
+    lld
+  ] ++ lib.optionals config.android.enable [
+    # packages/core-native: the core per Android ABI.
+    cargo-ndk
   ];
 
   # Env available in the shell and to scripts/services. The DATABASE_URLs derive their port from
@@ -127,6 +143,8 @@ in
   # rule). `version:bump 0.13.4` sets an explicit version; `version:bump patch|minor|major` steps it.
   # Then commit `chore(release): vX.Y.Z` and tag `vX.Y.Z` to release.
   scripts."version:bump".exec = ''bash "$DEVENV_ROOT/scripts/bump-version.sh" "$@"'';
+  scripts."core:wasm".exec = ''(cd "$DEVENV_ROOT/packages/core-wasm" && bun run build)'';
+  scripts."core:native".exec = ''(cd "$DEVENV_ROOT/packages/core-native" && bun run build)'';
   scripts."db:migrate".exec = "sqlx migrate run --source migrations";
   scripts."db:reset".exec = "sqlx database reset -y --source migrations";
   # Named test:all -- a script called "test" collides with the shell builtin, so `devenv shell
@@ -136,6 +154,8 @@ in
     set -euo pipefail
     cargo nextest run --workspace
     # Each package's `test` script (`bun test`), as in CI.
+    (cd packages/core-wasm && bun run build)
+    if [ -n "''${ANDROID_NDK_ROOT:-}" ]; then (cd packages/core-native && bun run build); fi
     (cd packages/client-core && bun run test)
     (cd packages/sdk && bun run test)
   '';

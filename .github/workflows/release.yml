@@ -133,6 +133,24 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
+      # packages/core-wasm: crates/atlas-bridge built to WebAssembly, which client-core and the SDK
+      # run their crypto on. wasm-bindgen-cli must match the wasm-bindgen crate (Cargo.lock).
+      - name: Install Rust (rust-toolchain.toml) with the wasm32 target
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: wasm-bindgen@0.2.130
+          fallback: none
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get install -y --no-install-recommends binaryen
+      # packages/core-native: the core per Android ABI, with the runner's NDK.
+      - name: Install the Android Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-ndk
       - run: bun install --frozen-lockfile
       # Built and packed in dependency order; bun rewrites the workspace:* dependencies to $VERSION.
       - name: Pack
@@ -223,7 +241,8 @@ jobs:
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           PRIVATE_REPO: ${{ github.event.repository.private }}
           REPOSITORY: ${{ github.repository }}
-        # client-core first: the SDK depends on it at exactly $VERSION.
+        # Dependency order: client-core's tests and the SDK need core-wasm, the SDK client-core,
+        # each at exactly $VERSION.
         run: |
           if [ "$TRUSTED" != true ] && [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "Neither NPM_TRUSTED_PUBLISHING nor NPM_TOKEN is set: skipping the npm publish."
@@ -239,7 +258,7 @@ jobs:
           else
             flags+=(--provenance)
           fi
-          for pkg in client-core sdk; do
+          for pkg in core-wasm core-native client-core sdk; do
             file="dist/atlastodo-$pkg-$VERSION.tgz"
             repo="$(tar -xzOf "$file" package/package.json | jq -r '.repository.url')"
             if [ "$PRIVATE_REPO" != true ] && [[ "$repo" != "git+https://github.com/$REPOSITORY.git" ]]; then
