@@ -1226,3 +1226,108 @@ async fn public_key_lookups_share_the_per_user_invite_budget() {
     let (status, _) = send(&router, "GET", &uri, Some(&bob.token), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+async fn role_of(router: &Router, viewer: &User, pid: &str, user: &User) -> String {
+    let (status, list) = send(
+        router,
+        "GET",
+        &format!("/projects/{pid}/members"),
+        Some(&viewer.token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user_id"] == user.id)
+        .map(|m| m["role"].as_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+async fn claim(router: &Router, user: &User, pid: &str) -> StatusCode {
+    send(
+        router,
+        "POST",
+        &format!("/projects/{pid}/claim-ownership"),
+        Some(&user.token),
+        json!({}),
+    )
+    .await
+    .0
+}
+
+/// Alice owns a project with Bob (editor) and Carol (commenter), then schedules her account's
+/// deletion.
+async fn owner_leaving(router: &Router, pool: &sqlx::PgPool) -> (User, User, User, String) {
+    let alice = new_user(router).await;
+    let bob = new_user(router).await;
+    let carol = new_user(router).await;
+    let pid = push_project(router, &alice).await;
+    invite(router, &alice, &pid, &bob).await;
+    accept(router, &bob, &pid).await;
+    let (status, body) = send(
+        router,
+        "POST",
+        &format!("/projects/{pid}/members"),
+        Some(&alice.token),
+        json!({ "email": carol.email, "role": "commenter" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    accept(router, &carol, &pid).await;
+    sqlx::query("UPDATE users SET deletion_scheduled_at = now() WHERE id = $1::uuid")
+        .bind(&alice.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (alice, bob, carol, pid)
+}
+
+async fn cancel_deletion(router: &Router, user: &User) {
+    let (status, body) = send(
+        router,
+        "POST",
+        "/auth/account/cancel-deletion",
+        None,
+        json!({ "email": user.email, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn an_editor_claims_a_leaving_owners_project_and_the_owner_gets_it_back_on_cancelling() {
+    let (router, pool) = setup_with_pool().await;
+    let (alice, bob, carol, pid) = owner_leaving(&router, &pool).await;
+
+    assert_eq!(claim(&router, &carol, &pid).await, StatusCode::FORBIDDEN);
+    assert_eq!(role_of(&router, &bob, &pid, &carol).await, "commenter");
+
+    assert_eq!(claim(&router, &bob, &pid).await, StatusCode::OK);
+    assert_eq!(role_of(&router, &bob, &pid, &bob).await, "owner");
+    assert_eq!(role_of(&router, &bob, &pid, &alice).await, "editor");
+
+    cancel_deletion(&router, &alice).await;
+    assert_eq!(role_of(&router, &bob, &pid, &alice).await, "owner");
+    assert_eq!(role_of(&router, &bob, &pid, &bob).await, "owner");
+}
+
+#[tokio::test]
+async fn a_role_set_after_a_claim_outlasts_the_owner_cancelling_their_deletion() {
+    let (router, pool) = setup_with_pool().await;
+    let (alice, bob, _carol, pid) = owner_leaving(&router, &pool).await;
+    assert_eq!(claim(&router, &bob, &pid).await, StatusCode::OK);
+    let (status, body) = send(
+        &router,
+        "PATCH",
+        &format!("/projects/{pid}/members/{}", alice.id),
+        Some(&bob.token),
+        json!({ "role": "commenter" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    cancel_deletion(&router, &alice).await;
+    assert_eq!(role_of(&router, &bob, &pid, &alice).await, "commenter");
+}

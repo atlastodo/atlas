@@ -508,6 +508,14 @@ When someone accepts, the server copies the project's existing history into thei
 then takes the lock only to correct for keys written since and to write the copy. A large
 project therefore does not hold up every other push.
 
+A project must not end with an owner who deletes their account. Once every active owner has
+scheduled their deletion, an active editor can claim it (`POST /projects/:id/claim-ownership`);
+a commenter cannot. The claim checks and changes the roles under a lock on those owners' accounts
+and memberships, so it cannot interleave with an owner cancelling their deletion: the owners
+become editors and the claimant an owner. An owner who cancels their deletion within the grace
+period gets the owner role back in every project claimed from them, and the claimant stays an
+owner too. Once anyone sets that member's role by hand, the claim no longer has a say in it.
+
 A member who was removed and then accepts a new invite still holds the tombstones the removal
 wrote, which are newer than the owner's fields. A device cannot drop a tombstone, only outrank
 it, so the backfill rewrites each hidden field just above its tombstone.

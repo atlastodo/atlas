@@ -2293,10 +2293,22 @@ pub async fn cancel_account_deletion(
                 return Err(AppError::AccountDeleted);
             }
 
+            // The account, then its memberships: the lock order a claim of ownership takes too.
+            let mut tx = state.pool.begin().await?;
             sqlx::query("UPDATE users SET deletion_scheduled_at = NULL WHERE id = $1")
                 .bind(user.id)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await?;
+            // An owner whose projects were claimed while the deletion was pending owns them again.
+            sqlx::query(
+                "UPDATE project_members SET role = 'owner', demoted_by_claim = FALSE,
+                        updated_at = now()
+                  WHERE user_id = $1 AND demoted_by_claim AND state = 'active'",
+            )
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
 
             broadcast_membership_change(&state, user.id).await;
 

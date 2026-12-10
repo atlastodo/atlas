@@ -755,7 +755,7 @@ async fn update_role(
         return Err(AppError::BadRequest("cannot demote the last owner".into()));
     }
     let n = sqlx::query(
-        "UPDATE project_members SET role = $3, updated_at = now()
+        "UPDATE project_members SET role = $3, demoted_by_claim = FALSE, updated_at = now()
          WHERE project_id = $1 AND user_id = $2",
     )
     .bind(project_id)
@@ -867,50 +867,75 @@ pub(crate) async fn announce_key_change(state: &AppState, project_id: Uuid) -> A
     Ok(())
 }
 
-/// `POST /projects/:id/claim-ownership`: an active member claims a project whose owners are all
-/// scheduled for deletion.
+/// `POST /projects/:id/claim-ownership`: an active editor claims a project whose owners are all
+/// scheduled for deletion. The owners become editors, marked so that cancelling their deletion
+/// makes them owners again (`demoted_by_claim`).
+///
+/// Locks the owners' accounts first, then the memberships, as cancelling a deletion does (the
+/// account, then its memberships), so the two serialize instead of deadlocking.
 async fn claim_ownership(
     State(state): State<AppState>,
     user: AuthUser,
     Path(project_id): Path<Uuid>,
 ) -> AppResult<Json<MemberView>> {
     user.require_app(crate::auth::root_key::TODO_APP)?;
-    let (caller_role, caller_state) = membership(&state.pool, project_id, user.user_id)
-        .await?
-        .ok_or_else(|| AppError::Forbidden("not a member of this project".into()))?;
+    let mut tx = state.pool.begin().await?;
+    let owners: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT u.id, (u.deletion_scheduled_at IS NOT NULL) FROM users u
+          WHERE u.id IN (SELECT user_id FROM project_members
+                          WHERE project_id = $1 AND role = 'owner' AND state = 'active')
+          ORDER BY u.id
+          FOR UPDATE",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await?;
 
+    let caller: Option<(String, String)> = sqlx::query_as(
+        "SELECT role, state FROM project_members WHERE project_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (caller_role, caller_state) = match caller {
+        Some((role, state)) => (Role::parse(&role)?, MemberState::parse(&state)?),
+        None => return Err(AppError::Forbidden("not a member of this project".into())),
+    };
     if caller_state != MemberState::Active {
         return Err(AppError::Forbidden(
             "only active members can claim ownership".into(),
         ));
     }
-
     if caller_role == Role::Owner {
+        tx.commit().await?;
         return Ok(Json(
             member_view(&state.pool, project_id, user.user_id).await?,
         ));
     }
+    if caller_role < Role::Editor {
+        return Err(AppError::Forbidden(
+            "only an editor can claim ownership".into(),
+        ));
+    }
 
-    let active_owners: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT pm.user_id, (u.deletion_scheduled_at IS NOT NULL) AS deletion_scheduled
-         FROM project_members pm JOIN users u ON u.id = pm.user_id
-         WHERE pm.project_id = $1 AND pm.role = 'owner' AND pm.state = 'active'",
-    )
-    .bind(project_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let any_unscheduled_owner = active_owners.iter().any(|(_, scheduled)| !scheduled);
-    if any_unscheduled_owner {
+    // The owners again, under the membership lock: one made owner since the first read is not
+    // among the accounts locked above.
+    let locked = lock_owners(&mut tx, project_id).await?;
+    if locked != owners.iter().map(|(id, _)| *id).collect::<Vec<_>>() {
+        return Err(AppError::Conflict(
+            "the project's owners changed; try again".into(),
+        ));
+    }
+    if owners.iter().any(|(_, scheduled)| !scheduled) {
         return Err(AppError::BadRequest(
             "cannot claim ownership while an active owner is not scheduled for deletion".into(),
         ));
     }
 
-    let mut tx = state.pool.begin().await?;
     let mut changed: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE project_members SET role = 'editor', updated_at = now()
-         WHERE project_id = $1 AND role = 'owner'
+        "UPDATE project_members SET role = 'editor', demoted_by_claim = TRUE, updated_at = now()
+         WHERE project_id = $1 AND role = 'owner' AND state = 'active'
          RETURNING user_id",
     )
     .bind(project_id)
@@ -919,7 +944,7 @@ async fn claim_ownership(
     changed.push(user.user_id);
 
     sqlx::query(
-        "UPDATE project_members SET role = 'owner', updated_at = now()
+        "UPDATE project_members SET role = 'owner', demoted_by_claim = FALSE, updated_at = now()
          WHERE project_id = $1 AND user_id = $2",
     )
     .bind(project_id)
