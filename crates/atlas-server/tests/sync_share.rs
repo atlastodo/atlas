@@ -362,15 +362,24 @@ async fn a_new_item_fans_out_by_its_scope() {
     );
 }
 
+/// An op of sealed entity `eid` under project `pid`'s key, of the `contribute` access class.
+fn contribution(eid: &str, pid: &str, field: &str, value: Value, wall: u64) -> Value {
+    let mut op = item(eid, pid, field, value, wall);
+    op["access"] = json!("contribute");
+    op
+}
+
+/// Decision 0008: in a shared project an `edit` op takes an editor, a `contribute` op any member,
+/// and a commenter writes only the contributions they first pushed. Every served op of a
+/// contribution says so, whoever pushed it and however.
 #[tokio::test]
-async fn any_active_member_can_edit_tasks_but_not_the_project_entity() {
-    // Every active member (even a commenter-role) has full admin over the project's items, but
-    // editing the project entity's own fields still needs Editor+.
+async fn commenters_add_only_their_own_contributions() {
     let state = make_state().await;
     let control = app(state.clone());
 
     let alice = new_user(&control).await;
     let carol = new_user(&control).await;
+    let dave = new_user(&control).await;
     let pid = Uuid::now_v7().to_string();
     let tid = Uuid::now_v7().to_string();
 
@@ -390,63 +399,135 @@ async fn any_active_member_can_edit_tasks_but_not_the_project_entity() {
     )
     .await;
     invite_and_accept(&control, &alice, &carol, &pid, "commenter").await;
+    invite_and_accept(&control, &alice, &dave, &pid, "editor").await;
 
-    // A commenter-role member may now edit a task field...
-    assert_eq!(
-        push(
-            &control,
-            &carol.token,
-            vec![item(&tid, &pid, "title", json!("edited"), 400)]
-        )
-        .await,
-        StatusCode::OK
-    );
-
-    // ...and create a section...
+    // A commenter edits nothing: not a task, not a new section, not the project.
     let sid = Uuid::now_v7().to_string();
+    for op in [
+        item(&tid, &pid, "title", json!("edited"), 400),
+        item(&sid, &pid, "project_id", json!(pid), 450),
+        project_op(&pid, "name", json!("renamed"), 460),
+    ] {
+        assert_eq!(
+            push(&control, &carol.token, vec![op.clone()]).await,
+            StatusCode::FORBIDDEN,
+            "{op}"
+        );
+    }
+    // Nor passes off an existing entity as a contribution.
     assert_eq!(
         push(
             &control,
             &carol.token,
-            vec![item(&sid, &pid, "project_id", json!(pid), 450)]
-        )
-        .await,
-        StatusCode::OK
-    );
-
-    // ...but may NOT edit the project entity itself (rename needs Editor+).
-    assert_eq!(
-        push(
-            &control,
-            &carol.token,
-            vec![project_op(&pid, "name", json!("renamed"), 460)]
+            vec![contribution(&tid, &pid, "title", json!("mine"), 470)]
         )
         .await,
         StatusCode::FORBIDDEN
     );
 
-    // And may still post a comment.
+    // A comment is a contribution: hers, fanned out, and served as one.
     let cid = Uuid::now_v7().to_string();
     assert_eq!(
         push(
             &control,
             &carol.token,
             vec![
-                item(&cid, &pid, "task_id", json!(tid), 500),
-                item(&cid, &pid, "body", json!("looks good"), 500),
+                contribution(&cid, &pid, "task_id", json!(tid), 500),
+                contribution(&cid, &pid, "body", json!("looks good"), 500),
             ],
         )
         .await,
         StatusCode::OK
     );
+    let body = |ops: &[Value], cid: &str| {
+        ops.iter()
+            .filter(|o| sets(o, cid, "body"))
+            .map(|o| (value_of(o), o["access"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        body(&partition_ops(&control, &alice).await, &cid),
+        [(json!("looks good"), json!("contribute"))]
+    );
+    // She re-writes her own.
+    assert_eq!(
+        push(
+            &control,
+            &carol.token,
+            vec![contribution(&cid, &pid, "body", json!("looks great"), 510)]
+        )
+        .await,
+        StatusCode::OK
+    );
 
-    // The comment reached the owner's partition (fanned out).
-    assert!(
-        partition_ops(&control, &alice)
-            .await
-            .iter()
-            .any(|o| sets(o, &cid, "body") && value_of(o) == "looks good"),
-        "comment should fan out to the project owner"
+    // Someone else's comment is not hers to touch; an editor's it is.
+    let other = Uuid::now_v7().to_string();
+    push(
+        &control,
+        &alice.token,
+        vec![
+            contribution(&other, &pid, "task_id", json!(tid), 600),
+            contribution(&other, &pid, "body", json!("ship it"), 600),
+        ],
+    )
+    .await;
+    assert_eq!(
+        push(
+            &control,
+            &carol.token,
+            vec![contribution(&other, &pid, "body", json!("no"), 610)]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        push(
+            &control,
+            &dave.token,
+            vec![contribution(
+                &other,
+                &pid,
+                "body",
+                json!("edited by dave"),
+                620
+            )]
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // An editor's op of a contribution that claims the edit class is still served as one.
+    assert_eq!(
+        push(
+            &control,
+            &dave.token,
+            vec![item(&cid, &pid, "body", json!("moderated"), 700)]
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(body(&partition_ops(&control, &alice).await, &cid)
+        .contains(&(json!("moderated"), json!("contribute"))));
+    // And a task op is served as the edit class (no `access`).
+    assert!(partition_ops(&control, &alice)
+        .await
+        .iter()
+        .filter(|o| o["entity_id"] == tid.as_str())
+        .all(|o| o.get("access").is_none()));
+}
+
+/// Only an entity members share by project can be a contribution (decision 0008).
+#[tokio::test]
+async fn only_shared_kinds_are_contributions() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let pid = Uuid::now_v7().to_string();
+    let mut op = project_op(&pid, "name", json!("P"), 100);
+    op["access"] = json!("contribute");
+    assert_eq!(
+        push(&control, &alice.token, vec![op]).await,
+        StatusCode::BAD_REQUEST
     );
 }
 
@@ -748,7 +829,7 @@ async fn every_delivered_op_names_its_pusher() {
         vec![item(&tid, &pid, "title", json!("t"), 200)],
     )
     .await;
-    invite_and_accept(&control, &alice, &carol, &pid, "commenter").await;
+    invite_and_accept(&control, &alice, &carol, &pid, "editor").await;
 
     // Carol pushes an activity claiming to come from Alice, in the op and in its value.
     let aid = Uuid::now_v7().to_string();
@@ -1299,8 +1380,8 @@ async fn a_far_future_stored_stamp_does_not_advance_the_server_clock() {
     );
 }
 
-/// Taking a task out of a shared project removes it for the members left behind, so it needs more
-/// than the commenter role that editing a task needs.
+/// Taking a task out of a shared project removes it for the members left behind, so it takes an
+/// editor, as editing it in place does (decision 0008).
 #[tokio::test]
 async fn only_an_editor_may_move_a_task_out_of_a_shared_project() {
     let state = make_state().await;
@@ -1337,8 +1418,8 @@ async fn only_an_editor_may_move_a_task_out_of_a_shared_project() {
             vec![item(&tid, &a, "title", json!("still commenting"), 400)],
         )
         .await,
-        StatusCode::OK,
-        "a commenter still edits the task in place"
+        StatusCode::FORBIDDEN,
+        "a commenter does not edit the task in place"
     );
     assert_eq!(
         push(
@@ -2010,7 +2091,7 @@ async fn an_op_id_names_one_op_across_the_server() {
         vec![project_op(&a, "name", json!("A"), 100)],
     )
     .await;
-    invite_and_accept(&control, &alice, &bob, &a, "commenter").await;
+    invite_and_accept(&control, &alice, &bob, &a, "editor").await;
     push(
         &control,
         &alice.token,
@@ -2036,7 +2117,7 @@ async fn an_op_id_names_one_op_across_the_server() {
         StatusCode::BAD_REQUEST
     );
 
-    // The commenter's edit lands; reusing its id for a move later is a retry, not a move.
+    // The editor's edit lands; reusing its id for a move later is a retry, not a move.
     assert_eq!(push(&control, &bob.token, vec![edit]).await, StatusCode::OK);
     assert_eq!(
         push(&control, &bob.token, vec![moved]).await,
@@ -2057,7 +2138,7 @@ async fn an_op_id_names_one_op_across_the_server() {
 }
 
 /// A co-member's op reaches a member only where the member holds the entity in a scope the op was
-/// authorized against. A commenter in Alice's project cannot overwrite or delete Alice's personal
+/// authorized against. Even an editor of Alice's project cannot overwrite or delete Alice's personal
 /// entities (the key-trust record's id is the same for every account) or her private project's
 /// items by naming their ids in the shared project.
 #[tokio::test]
@@ -2079,7 +2160,7 @@ async fn a_co_member_cannot_write_into_entities_held_outside_the_shared_project(
         ],
     )
     .await;
-    invite_and_accept(&control, &alice, &bob, &a, "commenter").await;
+    invite_and_accept(&control, &alice, &bob, &a, "editor").await;
 
     for id in [&mine, &secret] {
         assert_eq!(

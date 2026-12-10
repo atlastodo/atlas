@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
+mod access;
 mod apply;
 mod backfill;
 mod hub;

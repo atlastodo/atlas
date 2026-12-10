@@ -3,7 +3,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:atlas_client/crypto/field.dart';
+import 'package:atlas_client/crypto/keys.dart';
+import 'package:atlas_client/hlc.dart';
 import 'package:atlas_client/policy.dart';
+import 'package:atlas_client/wire.dart';
 import 'package:test/test.dart';
 
 import 'support/todo_app.dart';
@@ -51,6 +55,12 @@ void main() {
         expect(policy.actorFieldOf(a['kind'] as String), a['field'], reason: '${a['kind']}');
       }
       expect(policy.linkFields.toList()..sort(), v['link_fields']);
+      for (final a in v['access'] as List) {
+        expect(policy.contributes(a['kind'] as String), a['access'] == 'contribute', reason: '${a['kind']}');
+      }
+      for (final s in v['served'] as List) {
+        expect(!policy.forgedAccess(s['kind'] as String, s['access']), s['kept'], reason: '$s');
+      }
     });
 
     test('resolves each case', () {
@@ -63,6 +73,43 @@ void main() {
         );
         expect(got, c['expected'], reason: '${c['kind']} ${c['id']}');
       }
+    });
+
+    // Decision 0008: a contributing kind's ops are marked, and an op served as a contribution
+    // opens only as a contributing kind.
+    test('a contribution opens only as a contributing kind', () async {
+      final codec = WireCodec(policy);
+      final ring = Keyring(dek: generateKey())..addProjectKey('p1', 'k1', generateKey());
+      final k = ScopeKey(ring.projectKey('p1', 'k1')!, 'k1', const KeyScope.project('p1'));
+      const ts = Hlc(5, 0, 'node');
+      final comment = await codec.encode(
+        Operation.set(id: 'o1', entity: 'comment', entityId: 'c1', field: 'body', value: 'hi', ts: ts),
+        k,
+        ring,
+      );
+      final task = await codec.encode(
+        Operation.set(id: 'o2', entity: 'task', entityId: 't1', field: 'title', value: 'mine now', ts: ts),
+        k,
+        ring,
+      );
+      expect([comment['access'], task.containsKey('access')], ['contribute', false]);
+      expect((await codec.decode([comment, task], ring)).map((o) => o.entity), ['comment', 'task']);
+      final report = DecodeReport();
+      final ops = await codec.decode(
+        [
+          comment,
+          {...task, 'access': 'contribute'},
+        ],
+        ring,
+        report: report,
+      );
+      expect(
+        [ops.map((o) => o.entity).toList(), report.dropped],
+        [
+          ['comment'],
+          1,
+        ],
+      );
     });
 
     test('refuses invalid definitions', () {

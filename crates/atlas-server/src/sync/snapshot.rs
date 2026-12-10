@@ -227,6 +227,7 @@ pub(super) async fn keys_ops(
                 change: Change::Set { field, value },
                 ts: hlc(wall, counter, node),
                 pushed_by,
+                access: atlas_core::Access::Edit,
             };
             by_key.entry((entity, entity_id)).or_default().push(op);
         }
@@ -245,5 +246,6 @@ pub(super) async fn keys_ops(
             }
         }
     }
+    super::access::stamp(conn, &mut ops).await?;
     Ok(ops)
 }

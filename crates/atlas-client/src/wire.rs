@@ -44,7 +44,7 @@ pub fn encode_op(op: &Operation, k: &ScopeKey) -> Result<Value> {
         KeyScope::Project(p) => Value::from(p.as_str()),
     };
     let ts = json!({ "wall_ms": op.ts.wall_ms, "counter": op.ts.counter, "node": op.ts.node });
-    Ok(match &op.change {
+    let mut out = match &op.change {
         Change::Delete => json!({
             "id": op.id, "entity": wire, "entity_id": id, "scope": scope, "op": "delete", "ts": ts,
         }),
@@ -70,7 +70,19 @@ pub fn encode_op(op: &Operation, k: &ScopeKey) -> Result<Value> {
                 "field": wire_field, "value": value, "ts": ts,
             })
         }
-    })
+    };
+    if crate::apps::access_of(kind) == atlas_core::Access::Contribute {
+        out["access"] = json!("contribute");
+    }
+    Ok(out)
+}
+
+/// The access class the server served `w` with.
+fn served_access(w: &Value) -> atlas_core::Access {
+    match w.get("access").and_then(Value::as_str) {
+        Some("contribute") => atlas_core::Access::Contribute,
+        _ => atlas_core::Access::Edit,
+    }
 }
 
 /// Open a v3 value that arrived as `wire`.`wire_field` of `id` in `scope`: only with a held key of
@@ -220,6 +232,7 @@ pub fn decode_ops(
         }
         if is_delete {
             match real_kind_of(entity, None).or_else(|| store.kind_of(id)) {
+                Some(kind) if crate::apps::forged_access(&kind, served_access(w)) => {}
                 Some(kind) => out.push(Decoded {
                     op: make(kind, Change::Delete),
                     opened: None,
@@ -264,9 +277,14 @@ pub fn decode_ops(
                     .get("pushed_by")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                access: served_access(w),
             });
             continue;
         };
+        if crate::apps::forged_access(&opened.kind, served_access(w)) {
+            // A member's contribution that only an editor may write (decision 0008).
+            continue;
+        }
         if crate::apps::actor_field_of(&opened.kind).as_deref() == Some(opened.field.as_str()) {
             // The server says who pushed an op; an entry naming someone else as its writer is forged.
             let pushed_by = w.get("pushed_by").and_then(Value::as_str);
@@ -408,6 +426,54 @@ mod tests {
         moved["field"] = json!("0".repeat(32));
         let (ops, aside) = decode_ops(&[moved], &keyring, &store, Some);
         assert!(ops.is_empty() && aside.sealed.len() == 1);
+    }
+
+    /// Decision 0008: a contributing kind's ops are marked, and an op served as a contribution
+    /// opens only as a contributing kind, also once a later key revives it.
+    #[test]
+    fn a_contribution_opens_only_as_a_contributing_kind() {
+        crate::testing::register_test_app();
+        let (keyring, _, project) = keys();
+        let store = Store::new(Uuid::nil());
+        let comment = encode_op(
+            &set(EntityKind::Comment, Uuid::new_v4(), "body", json!("hi")),
+            &project,
+        )
+        .unwrap();
+        assert_eq!(comment["access"], "contribute");
+        let mut task = encode_op(
+            &set(EntityKind::Task, Uuid::new_v4(), "title", json!("mine now")),
+            &project,
+        )
+        .unwrap();
+        assert!(task.get("access").is_none());
+        assert_eq!(
+            decode_ops(&[comment.clone(), task.clone()], &keyring, &store, Some)
+                .0
+                .len(),
+            2
+        );
+        task["access"] = json!("contribute");
+        let (ops, _) = decode_ops(&[comment, task.clone()], &keyring, &store, Some);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].op.entity, EntityKind::Comment);
+
+        // Sealed until the project's key arrives, then still refused.
+        let mut store = Store::new(Uuid::nil());
+        let mut later = Keyring::new(
+            crate::crypto::random_bytes(),
+            crate::crypto::random_bytes(),
+            None,
+        );
+        let (_, aside) = decode_ops(&[task], &later, &store, Some);
+        for pending in aside.sealed {
+            store.add_sealed(pending);
+        }
+        later.set_project_key("p1", [9u8; 32]);
+        assert_eq!(
+            crate::scope::revive_locked_values(&mut store, &later, Some("me"), true).0,
+            0
+        );
     }
 
     #[test]

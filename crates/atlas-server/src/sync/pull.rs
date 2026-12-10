@@ -57,6 +57,7 @@ impl OpRow {
             entity_id: self.entity_id,
             scope: self.scope,
             pushed_by: self.pushed_by,
+            access: atlas_core::Access::Edit,
             change,
             ts: Hlc {
                 wall_ms: self.hlc_wall_ms as u64,
@@ -128,10 +129,11 @@ pub(super) async fn ops_page(
         }
     }
 
-    let operations = rows
+    let mut operations = rows
         .into_iter()
         .map(OpRow::into_operation)
         .collect::<AppResult<Vec<_>>>()?;
+    super::access::stamp(&mut *pool.acquire().await?, &mut operations).await?;
     Ok(PullResponse {
         operations,
         cursor,

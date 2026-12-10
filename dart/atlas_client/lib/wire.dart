@@ -126,7 +126,14 @@ class WireCodec {
   Future<Map<String, Object?>> encode(Operation op, ScopeKey k, Keyring ring) async {
     final wire = policy.wireKindOf(op.entity);
     if (wire == null || wire == 'project_member') throw ArgumentError('cannot push ${op.entity} ops');
-    final base = <String, Object?>{'id': op.id, 'entity': wire, 'entity_id': op.entityId, 'scope': k.scope.projectId, 'ts': op.ts.toJson()};
+    final base = <String, Object?>{
+      'id': op.id,
+      'entity': wire,
+      'entity_id': op.entityId,
+      'scope': k.scope.projectId,
+      'ts': op.ts.toJson(),
+      if (policy.contributes(op.entity)) 'access': 'contribute',
+    };
     if (op.isDelete) return {...base, 'op': 'delete'};
     final field = wireFieldOf(ring, k.key, op.entity, op.entityId, op.field!);
     final value = policy.shouldEncrypt(op.entity, op.field!)
@@ -191,6 +198,10 @@ class WireCodec {
       }
       if (w['op'] == 'delete') {
         final kind = policy.realKindOf(wire) ?? kindOf?.call(entityId);
+        if (kind != null && policy.forgedAccess(kind, w['access'])) {
+          report?.dropped++;
+          continue;
+        }
         out.add(Operation.delete(id: id, entity: kind ?? wire, entityId: entityId, ts: ts));
         if (kind == null) pendingDeletes.add(out.length - 1);
         continue;
@@ -221,6 +232,11 @@ class WireCodec {
       }
       if (opened == null) {
         report?.locked.add(Map<String, Object?>.from(w));
+        continue;
+      }
+      if (policy.forgedAccess(opened.kind, w['access'])) {
+        // A member's contribution that only an editor may write (decision 0008).
+        report?.dropped++;
         continue;
       }
       if (opened.field == policy.actorFieldOf(opened.kind) && (w['pushed_by'] == null || opened.value != w['pushed_by'])) {

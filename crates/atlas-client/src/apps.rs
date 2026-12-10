@@ -10,11 +10,14 @@
 //!   of `kind` whose scope it takes. No rule: personal.
 //! - `actor_field` names the account that wrote the entity: an op setting it to anyone but the
 //!   pusher is dropped as forged, and only that account re-writes the entity.
+//! - `access` is the kind's access class (`docs/decisions/0008-access-classes.md`): `edit` (the
+//!   default) or `contribute`, which every op of the kind carries and the server enforces by role.
+//!   An op served as a contribution whose kind is `edit` is dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
-use atlas_core::{AppManifest, PlaintextFields, Registry, UNNAMESPACED_APPS};
+use atlas_core::{Access, AppManifest, PlaintextFields, Registry, UNNAMESPACED_APPS};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
@@ -55,6 +58,8 @@ pub struct KindDefinition {
     pub scope: Option<ScopeRule>,
     #[serde(default)]
     pub actor_field: Option<String>,
+    #[serde(default)]
+    pub access: Option<Access>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -80,6 +85,7 @@ pub struct ResolvedKind {
     pub legacy_plaintext_fields: Vec<String>,
     pub scope: Option<ScopeRule>,
     pub actor_field: Option<String>,
+    pub access: Access,
 }
 
 impl ResolvedKind {
@@ -118,6 +124,7 @@ fn build_table(defs: &[AppDefinition]) -> Table {
                     legacy_plaintext_fields: spec.legacy_plaintext_fields.clone(),
                     scope: container.then_some(ScopeRule::Container),
                     actor_field: None,
+                    access: Access::Edit,
                 },
             );
         }
@@ -132,6 +139,7 @@ fn build_table(defs: &[AppDefinition]) -> Table {
                 legacy_plaintext_fields: Vec::new(),
                 scope: None,
                 actor_field: None,
+                access: Access::Edit,
             });
             if let Some(wire) = &d.wire {
                 entry.wire = wire.clone();
@@ -142,6 +150,7 @@ fn build_table(defs: &[AppDefinition]) -> Table {
             if d.actor_field.is_some() {
                 entry.actor_field = d.actor_field.clone();
             }
+            entry.access = d.access.unwrap_or_default();
         }
     }
     table
@@ -194,6 +203,12 @@ fn definition_error(def: &AppDefinition, all: &[AppDefinition]) -> Option<String
         };
         if !wire_ok {
             return Some(format!("{what} cannot travel as \"{wire}\""));
+        }
+        if d.access == Some(Access::Contribute) && (wire != sealed || !has_wire(&project)) {
+            return Some(format!(
+                "{what}: only a kind travelling as \"{sealed}\" in an app with share containers \
+                 can be a contribution"
+            ));
         }
         if d.actor_field.as_deref() == Some("") {
             return Some(format!("{what}: actor_field must be a field name"));
@@ -336,6 +351,17 @@ pub fn actor_field_of(kind: &str) -> Option<String> {
     table().get(kind).and_then(|k| k.actor_field.clone())
 }
 
+/// The access class of `kind` (`edit` for a kind no definition names).
+pub fn access_of(kind: &str) -> Access {
+    table().get(kind).map_or(Access::Edit, |k| k.access)
+}
+
+/// Whether an op the server served with class `served` cannot be one of `kind`: a member's
+/// contribution whose kind only editors write.
+pub fn forged_access(kind: &str, served: Access) -> bool {
+    served == Access::Contribute && access_of(kind) != Access::Contribute
+}
+
 /// Every field a scope link reads, of any kind.
 pub fn scope_link_fields() -> BTreeSet<String> {
     let mut fields = BTreeSet::new();
@@ -388,6 +414,22 @@ mod tests {
         for c in v["actor_fields"].as_array().unwrap() {
             let k = c["kind"].as_str().unwrap();
             assert_eq!(actor_field_of(k).as_deref(), c["field"].as_str(), "{k}");
+        }
+        for c in v["access"].as_array().unwrap() {
+            let k = c["kind"].as_str().unwrap();
+            assert_eq!(access_of(k).as_str(), c["access"].as_str().unwrap(), "{k}");
+        }
+        for c in v["served"].as_array().unwrap() {
+            let k = c["kind"].as_str().unwrap();
+            let served = match c["access"].as_str() {
+                Some("contribute") => Access::Contribute,
+                _ => Access::Edit,
+            };
+            assert_eq!(
+                !forged_access(k, served),
+                c["kept"].as_bool().unwrap(),
+                "{c}"
+            );
         }
         let fields: Vec<String> = scope_link_fields().into_iter().collect();
         let expected: Vec<String> = serde_json::from_value(v["link_fields"].clone()).unwrap();

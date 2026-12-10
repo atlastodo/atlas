@@ -113,6 +113,9 @@ pub struct SealedPending {
     /// Absent in state saved before it was kept, which then fails that check.
     #[serde(default)]
     pub pushed_by: Option<String>,
+    /// The access class the server served the op with (decision 0008).
+    #[serde(default)]
+    pub access: atlas_core::Access,
 }
 
 /// A sealed value opened by [`Store::revive_sealed`]'s callback.

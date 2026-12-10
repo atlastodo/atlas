@@ -495,6 +495,9 @@ pub fn revive_locked_values(
         {
             return None;
         }
+        if crate::apps::forged_access(&opened.kind, pending.access) {
+            return None;
+        }
         Some(opened)
     });
     let count = revived.len() + sealed.len();

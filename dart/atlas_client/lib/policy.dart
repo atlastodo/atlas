@@ -102,19 +102,24 @@ class ScopeLink {
 }
 
 /// A kind's scope: the share container itself ([self]), or links to follow, first set wins.
+/// [contribute]: the kind's access class is `contribute` (members add their own entries, a
+/// commenter included) rather than `edit` (decision 0008 in core's docs).
 class KindDefinition {
-  const KindDefinition({this.wire, this.self = false, this.links, this.actorField});
+  const KindDefinition({this.wire, this.self = false, this.links, this.actorField, this.contribute = false});
   final String? wire;
   final bool self;
   final List<ScopeLink>? links;
   final String? actorField;
+  final bool contribute;
 
-  /// From the JSON form (`{"scope": "self" | [{field, kind?}], "actor_field", "wire"}`).
+  /// From the JSON form (`{"scope": "self" | [{field, kind?}], "actor_field", "wire", "access"}`).
   factory KindDefinition.fromJson(Map j) {
     final s = j['scope'];
     for (final k in j.keys) {
-      if (!const {'wire', 'scope', 'actor_field'}.contains(k)) throw ArgumentError('unknown key "$k"');
+      if (!const {'wire', 'scope', 'actor_field', 'access'}.contains(k)) throw ArgumentError('unknown key "$k"');
     }
+    final access = j['access'];
+    if (access != null && access != 'edit' && access != 'contribute') throw ArgumentError('access must be "edit" or "contribute"');
     if (s != null && s != 'self' && (s is! List || s.isEmpty)) throw ArgumentError('scope must be "self" or a list of links');
     final links = s is List
         ? [
@@ -127,7 +132,13 @@ class KindDefinition {
         : null;
     final actor = j['actor_field'];
     if (actor != null && (actor is! String || actor.isEmpty)) throw ArgumentError('actor_field must be a field name');
-    return KindDefinition(wire: j['wire'] as String?, self: s == 'self', links: links, actorField: actor as String?);
+    return KindDefinition(
+      wire: j['wire'] as String?,
+      self: s == 'self',
+      links: links,
+      actorField: actor as String?,
+      contribute: access == 'contribute',
+    );
   }
 }
 
@@ -165,6 +176,7 @@ class _Kind {
   bool self;
   List<ScopeLink>? links;
   String? actorField;
+  bool contribute = false;
 }
 
 /// What the server sees of each field and which key encrypts each row: the manifests joined with
@@ -192,6 +204,7 @@ class FieldPolicy {
         if (e.value.self) k.self = true;
         if (e.value.links != null) k.links = e.value.links;
         k.actorField = e.value.actorField;
+        k.contribute = e.value.contribute;
       }
     }
     final cycle = _cycle();
@@ -217,6 +230,9 @@ class FieldPolicy {
       final base = owner?.kinds[kind];
       final wire = d.wire ?? base?.wire ?? sealed;
       if (base != null ? wire != base.wire : (wire != sealed || !wires.contains(sealed))) return '$what cannot travel as "$wire"';
+      if (d.contribute && (wire != sealed || !wires.contains(project))) {
+        return '$what: only a kind travelling as "$sealed" in an app with share containers can be a contribution';
+      }
       if (wire == project && d.links != null) return '$what: a "$project" kind is a share container';
       if (d.self && wire != project) return '$what: only a "$project" kind is a share container';
       if (d.links != null) {
@@ -255,6 +271,13 @@ class FieldPolicy {
   String? wireKindOf(String kind) => _table[kind]?.manifest.wire;
 
   String? actorFieldOf(String kind) => _table[kind]?.actorField;
+
+  /// Whether [kind]'s access class is `contribute` (else `edit`).
+  bool contributes(String kind) => _table[kind]?.contribute ?? false;
+
+  /// Whether an op the server served as [served] (its `access`) cannot be one of [kind]: a
+  /// member's contribution whose kind only editors write.
+  bool forgedAccess(String kind, Object? served) => served == 'contribute' && !contributes(kind);
 
   /// The scope links of [kind] (null: personal, or the share container itself).
   List<ScopeLink>? scopeLinksOf(String kind) => _table[kind]?.links;

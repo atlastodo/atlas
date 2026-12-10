@@ -182,7 +182,11 @@ registers at start-up (`registerApp` in `dart/atlas_client/lib/policy.dart`,
   "app": "todo",
   "kinds": {
     "task": { "scope": [{ "field": "project_id" }] },
-    "comment": { "scope": [{ "field": "task_id", "kind": "task" }] },
+    "comment": {
+      "scope": [{ "field": "task_id", "kind": "task" }],
+      "actor_field": "author_id",
+      "access": "contribute"
+    },
     "activity": {
       "scope": [{ "field": "task_id", "kind": "task" }, { "field": "project_id" }],
       "actor_field": "actor_id"
@@ -204,6 +208,12 @@ registers at start-up (`registerApp` in `dart/atlas_client/lib/policy.dart`,
   re-encrypts (`rescopeEntity`, `rescopeProject`).
 - **`actor_field`** names the account that wrote an entry: an op setting it to anyone but the
   account that pushed it is dropped as forged, and only that account re-writes it.
+- **`access`** is the kind's access class ([decision 0008](./decisions/0008-access-classes.md)):
+  `edit` (the default) for the project's content, which in a shared project only editors and
+  owners write, or `contribute` for members' own entries, which any member writes and a commenter
+  only their own. The engine marks every op with it, the server enforces it by role, and a client
+  drops an op marked `contribute` whose real kind is `edit`. Core knows the two classes, never
+  which kinds use them.
 
 `registerApp` refuses a definition the server would not accept: an app without a bundled
 manifest, another app's kind, an un-namespaced kind of a later app, a wire kind other than the
@@ -486,7 +496,9 @@ answer is `410`.
 ### Sharing
 
 Membership lives in `project_member` rows, which only the server writes into each member's
-partition. Roles are owner, editor and commenter. An owner invites an existing account by
+partition. Roles are owner, editor and commenter: in a shared project an op of the `edit` class
+takes an editor, one of the `contribute` class any member, and a commenter only on what they
+first pushed (App definitions, `access`). An owner invites an existing account by
 email, and the invitee accepts or declines. Membership is changed through REST, not through the
 op log, and a successful change triggers a sync so the updated `project_member` entities
 arrive.

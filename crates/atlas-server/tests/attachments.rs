@@ -287,7 +287,7 @@ async fn setup_project_with_task(
             "POST",
             &format!("/projects/{pid}/members"),
             Some(&owner.token),
-            json!({ "email": member.email, "role": "commenter" }),
+            json!({ "email": member.email, "role": "editor" }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "invite");
@@ -423,7 +423,7 @@ async fn wire_roundtrip_push_pull_and_snapshot_backfill() {
     assert_eq!(
         push_attachment_meta(&router, &bob, &tid, &aid2, &sha, 400).await,
         StatusCode::OK,
-        "a commenter may author attachment ops on the shared project"
+        "a co-member may author attachment ops on the shared project"
     );
 
     // Bob pulls: both attachment sets (his own and the fanned-in one) are in his partition.
@@ -456,7 +456,7 @@ async fn wire_roundtrip_push_pull_and_snapshot_backfill() {
         "POST",
         &format!("/projects/{pid}/members"),
         Some(&alice.token),
-        json!({ "email": bob2.email, "role": "commenter" }),
+        json!({ "email": bob2.email, "role": "editor" }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -634,7 +634,7 @@ async fn download_authorization_and_member_removal_revocation() {
         "POST",
         &format!("/projects/{pid}/members"),
         Some(&alice.token),
-        json!({ "email": bob.email, "role": "commenter" }),
+        json!({ "email": bob.email, "role": "editor" }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "re-invite");
@@ -2062,7 +2062,7 @@ async fn a_shared_projects_blob_stays_bound_to_it() {
         .parse()
         .unwrap();
 
-    // Bob (a commenter) attaches a file in the shared project: bound to it.
+    // Bob (an editor) attaches a file in the shared project: bound to it.
     let shared = unique("shared file");
     let (_, sha) = put(&router, &bob, &shared).await;
     let aid = Uuid::now_v7().to_string();

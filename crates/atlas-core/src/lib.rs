@@ -14,4 +14,4 @@ pub use manifest::{
     AppManifest, KindManifest, PlaintextFields, Registry, TokenPolicy, WireKindManifest,
     UNNAMESPACED_APPS,
 };
-pub use op::{Change, EntityKind, Operation, WireKind, WireOperation};
+pub use op::{Access, Change, EntityKind, Operation, WireKind, WireOperation};

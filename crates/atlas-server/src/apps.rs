@@ -41,6 +41,8 @@ pub const CAPABILITIES: &[&str] = &[
     "app_scoped_api_tokens",
     // API tokens with an expiry and read-only tokens, as the apps' manifests require them.
     "api_token_policies",
+    // Ops carry an access class, enforced by role in shared projects (decision 0008).
+    "access_classes",
 ];
 
 /// Advertised next to [`CAPABILITIES`] when the instance has passkeys on (`WEBAUTHN_RP_ID`).
