@@ -29,13 +29,6 @@ class PasswordKdf {
   /// Argon2id, 64 MiB, 3 passes, 1 lane. Must match the server's `Kdf::CURRENT`.
   static const current = PasswordKdf.argon2id(memoryKib: 65536, iterations: 3, parallelism: 1);
 
-  /// Whether it is [current] (else sign-in moves the account to it).
-  bool get isCurrent =>
-      version == current.version &&
-      memoryKib == current.memoryKib &&
-      iterations == current.iterations &&
-      parallelism == current.parallelism;
-
   Map<String, Object?> toWire() => version == 1
       ? {
           'kdf_version': 1,
@@ -78,8 +71,15 @@ PasswordKdf _kdfOf(Map wire) {
       : PasswordKdf.argon2id(memoryKib: p['memory_kib'] as int, iterations: p['iterations'] as int, parallelism: p['parallelism'] as int);
 }
 
-/// A server naming no KDF predates per-account KDFs: only a version 1 credential works there.
-PasswordKdf kdfForNewCredential(Object? serverKdfVersion) => serverKdfVersion == null ? PasswordKdf.legacy : PasswordKdf.current;
+/// The KDF to derive an account's password with, from the server's salt answer: version 2 only.
+/// Version 1 (PBKDF2), or no version at all, is refused ([UnsupportedKdf]) rather than answered
+/// with a hash that is cheaper to brute-force: a hostile server could name it for any account.
+PasswordKdf passwordKdfOf(Object? version, Object? params) {
+  final kdf = kdfFromWire(version, params);
+  if (kdf == null) throw const UnsupportedKdf('none named (a server from before per-account KDFs)');
+  if (kdf.version != PasswordKdf.current.version) throw UnsupportedKdf('version ${kdf.version} (PBKDF2), an older and weaker one');
+  return kdf;
+}
 
 String generateSalt() => bytesToHex(randomBytes(16));
 

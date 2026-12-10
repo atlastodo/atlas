@@ -252,9 +252,12 @@ instead of a password. Details in [docs/architecture.md](./docs/architecture.md#
 
 Installs from before the first public release migrate automatically. The first sync of the updated
 app rewrites old-format values in the current bound format and records the key trust baseline from
-the keys the device holds; the next password sign-in moves a PBKDF2 account to Argon2id. Until that finishes, the server could
-move an old-format value between fields under the same key, and a PBKDF2 login hash is cheaper to
-brute-force. Fresh installs are not affected.
+the keys the device holds. Until that finishes, the server could move an old-format value between
+fields under the same key. Fresh installs are not affected.
+
+Since 0.2 the clients refuse to sign in to an account still on the old PBKDF2 password scheme, and
+to any server that names it, so a hostile server cannot downgrade a sign-in to the cheaper hash. A
+0.1 client moves such an account to Argon2id at its next sign-in.
 
 ### Known limitations
 

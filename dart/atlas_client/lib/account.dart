@@ -129,8 +129,7 @@ Future<SignupResult> signUp(
   @visibleForTesting bool withRootKey = true,
 }) async {
   email = normalizeEmail(email);
-  final salt0 = await api.getSalt(email);
-  final kdf = kdfOverride ?? kdfForNewCredential(salt0['kdf_version']);
+  final kdf = kdfOverride ?? PasswordKdf.current;
   if ((password == null) == (passkey == null)) throw ArgumentError('a password or a passkey');
   final salt = generateSalt();
   final derived = password == null ? null : await deriveAuthAndMek(password, salt, kdf);
@@ -207,7 +206,7 @@ Future<AccountSession> signIn(
   email = normalizeEmail(email);
   final saltRes = await api.getSalt(email);
   if (saltRes['is_e2ee'] == false) throw const LegacyAccount();
-  final kdf = kdfFromWire(saltRes['kdf_version'], saltRes['kdf_params']) ?? PasswordKdf.legacy;
+  final kdf = passwordKdfOf(saltRes['kdf_version'], saltRes['kdf_params']);
   final salt = saltRes['salt'] as String?;
   if (salt == null) throw StateError('the server sent no salt for this account');
   final derived = await deriveAuthAndMek(password, salt, kdf);
@@ -256,13 +255,6 @@ Future<AccountSession> signIn(
     );
   } on Object {
     // Offline, or a server predating root keys.
-  }
-  if (!kdf.isCurrent) {
-    try {
-      await changePassword(api, session, current: password, next: password, kdfUpgrade: true);
-    } on Object {
-      // The old KDF keeps working; the next sign-in retries.
-    }
   }
   return session;
 }
@@ -380,7 +372,7 @@ Future<OwnerProof> proveWithPassword(AtlasApi api, AccountSession session, Strin
   final saltRes = await api.getSalt(session.email);
   final salt = saltRes['salt'];
   if (salt is! String) throw const WrongPassword(); // a passkey-only account has no password
-  final kdf = kdfFromWire(saltRes['kdf_version'], saltRes['kdf_params']) ?? PasswordKdf.legacy;
+  final kdf = passwordKdfOf(saltRes['kdf_version'], saltRes['kdf_params']);
   final d = await deriveAuthAndMek(password, salt, kdf);
   Uint8List? root;
   try {
@@ -523,7 +515,7 @@ Future<AccountSession> recoverAccount(
 }) async {
   email = normalizeEmail(email);
   if (!validateRecoveryPhrase(phrase)) throw const RecoveryPhraseMismatch();
-  final newKdf = kdfForNewCredential((await api.getSalt(email))['kdf_version']);
+  const newKdf = PasswordKdf.current;
   final rec = await api.getRecoveryKeys(email);
   final challenge = rec['challenge'];
   if (challenge is! Map) throw StateError('the server sent no recovery challenge');
@@ -620,7 +612,7 @@ Future<Map<String, Object?>> passwordCheck(AtlasApi api, AccountSession session)
 
 /// Whether [password] opens the root key slot in [check] (from [passwordCheck]); no server.
 Future<bool> checkPassword(Map<String, Object?> check, AccountSession session, String password) async {
-  final kdf = kdfFromWire(check['kdf_version'], check['kdf_params']) ?? PasswordKdf.legacy;
+  final kdf = passwordKdfOf(check['kdf_version'], check['kdf_params']);
   final d = await deriveAuthAndMek(password, check['salt'] as String, kdf);
   try {
     await unwrapRootKey(check['slot'] as Map, d.mek, session.userId, 'password');
@@ -632,17 +624,11 @@ Future<bool> checkPassword(Map<String, Object?> check, AccountSession session, S
 
 /// SY-A-7: a new password (and the current KDF) for the signed-in account. The keys stay; only
 /// their password wraps change. Throws [ApiError] 401/403 for a wrong current password.
-Future<void> changePassword(
-  AtlasApi api,
-  AccountSession session, {
-  required String current,
-  required String next,
-  bool kdfUpgrade = false,
-}) async {
+Future<void> changePassword(AtlasApi api, AccountSession session, {required String current, required String next}) async {
   final saltRes = await api.getSalt(session.email);
   final salt = saltRes['salt'] as String;
-  final kdf = kdfFromWire(saltRes['kdf_version'], saltRes['kdf_params']) ?? PasswordKdf.legacy;
-  final newKdf = kdfForNewCredential(saltRes['kdf_version']);
+  final kdf = passwordKdfOf(saltRes['kdf_version'], saltRes['kdf_params']);
+  const newKdf = PasswordKdf.current;
   final cur = await deriveAuthAndMek(current, salt, kdf);
   final nxt = await deriveAuthAndMek(next, salt, newKdf);
   Uint8List? root;
@@ -660,7 +646,6 @@ Future<void> changePassword(
     'encrypted_dek': (await wrapKey(session.dek, nxt.mek)).toJson(),
     'encrypted_private_key': (await wrapKey(session.privateKey, nxt.mek)).toJson(),
     ...newKdf.toWire(),
-    if (kdfUpgrade) 'kdf_upgrade': true,
     if (root != null) 'encrypted_root_key': await wrapRootKey(root, nxt.mek, session.userId, 'password'),
   });
 }

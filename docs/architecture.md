@@ -794,11 +794,13 @@ hash (`atlas-auth-v1`) and the MEK (`atlas-mek-v1`), the same for every version.
 
 - Version 2 is the current one: Argon2id (RFC 9106, v1.3) over the NFC-normalized password, with
   64 MiB of memory, 3 passes and 1 lane.
-- Version 1 is PBKDF2-HMAC-SHA256 with 600 000 iterations over the password as typed. Accounts
-  from before version 2 keep it until the owner next signs in. The client then derives the
-  version 2 key, re-wraps the DEK and private key under the new MEK, and swaps the credential,
-  the wraps and the version in one request (`POST /auth/change-password` with `kdf_upgrade`),
-  authenticated by the version 1 auth hash. If that fails, the account stays on version 1.
+- Version 1 was PBKDF2-HMAC-SHA256 with 600 000 iterations over the password as typed, used by
+  accounts made before version 2. Since 0.2 the clients refuse it: a salt answer naming version
+  1, or no version, is never acted on, so a server (or anyone in the middle) cannot downgrade a
+  sign-in to the cheaper hash and brute-force the password from what it receives. An account
+  still on version 1 has to be moved with a 0.1 client first, which upgrades it at sign-in. The
+  vectors keep version 1, and the server still accepts the upgrade request
+  (`POST /auth/change-password` with `kdf_upgrade`) that 0.1 clients send.
 
 Signup, password changes and recovery always write version 2. The client refuses parameters
 below version 2's or beyond what a phone can run, and the server refuses to store them. For an

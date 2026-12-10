@@ -215,8 +215,12 @@ void main() {
       expect(() => kdfFromWire(2, {'iterations': 3, 'memory_kib': 1024, 'parallelism': 1}), throwsA(isA<UnsupportedKdf>()));
       expect(() => kdfFromWire(3, {}), throwsA(isA<UnsupportedKdf>()));
       expect(() => kdfFromWire(null, {}), throwsA(isA<UnsupportedKdf>()));
-      expect(kdfForNewCredential(null), PasswordKdf.legacy);
-      expect(kdfForNewCredential(2), PasswordKdf.current);
+    });
+
+    test('a sign-in derives only with version 2: PBKDF2, or no KDF named, is refused', () {
+      expect(passwordKdfOf(2, {'iterations': 3, 'memory_kib': 65536, 'parallelism': 1}), PasswordKdf.current);
+      expect(() => passwordKdfOf(1, {'iterations': 600000}), throwsA(isA<UnsupportedKdf>()));
+      expect(() => passwordKdfOf(null, null), throwsA(isA<UnsupportedKdf>()));
     });
   });
 
