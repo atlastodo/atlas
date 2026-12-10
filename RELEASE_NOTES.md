@@ -1,7 +1,4 @@
-## v0.2.0-rc.2
+## v0.2.0-rc.3
 
 ### Features
-- Sign-ins carry an install key; the password checks offline
-
-### Fixes
-- Atlas_client re-exports coreReady and CoreError
+- A refused change no longer blocks sync
