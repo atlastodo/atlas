@@ -28,6 +28,10 @@ A stable release's notes list the commits since the last stable tag, so they car
 did; an rc lists the commits since the last tag of any kind. Review them in the diff: they become
 the GitHub Release notes.
 
+A stable release that starts a new minor version (0.2.0, 0.3.0) opens its notes with what
+operators and users must know to upgrade, from [upgrading.md](./upgrading.md): add that section
+by hand in the review, above the generated lists, and keep upgrading.md itself current.
+
 ## Cutting a release
 
 Work lands on the long-lived `dev` branch; `main` is stable-only and takes pull requests alone
