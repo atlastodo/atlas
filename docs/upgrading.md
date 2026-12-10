@@ -18,6 +18,9 @@ What changes for people using it:
   may add comments and edit or delete the ones it added, and the server refuses anything else.
   A 0.1 app sends a comment as an ordinary edit, so a commenter on a 0.1 app can no longer
   comment; they can once they update. Editors and owners are not affected.
+- **PBKDF2 accounts must be upgraded first.** 0.2 clients refuse the old PBKDF2 password scheme,
+  so a hostile server cannot downgrade a sign-in to it. An account made before Argon2id that
+  nobody has signed in to since signs in once with a 0.1 client, which moves it to Argon2id.
 - **Claiming a project needs an editor.** Once every owner of a project has scheduled their
   account's deletion, an editor (no longer any member) can claim it, and an owner who cancels
   the deletion gets the role back.
