@@ -1,5 +1,6 @@
 // TokenSession end to end against a running atlas-server (`devenv up`, http://127.0.0.1:8787;
-// another with ATLAS_TEST_SERVER), as the TypeScript SDK's session test. Skipped when none answers.
+// another with ATLAS_TEST_SERVER). Skipped when none answers, unless ATLAS_TEST_SERVER names one:
+// then a server that does not answer fails it (CI starts one).
 
 import 'dart:convert';
 import 'dart:io';
@@ -70,5 +71,5 @@ void main() async {
     await a.push();
     await b.syncOrThrow();
     expect(b.store.get(task), isNull);
-  }, skip: up ? false : 'no atlas-server at $server');
+  }, skip: up || Platform.environment.containsKey('ATLAS_TEST_SERVER') ? false : 'no atlas-server at $server');
 }

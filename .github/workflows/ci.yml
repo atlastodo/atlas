@@ -270,12 +270,26 @@ jobs:
 
   # The Dart client packages (dart/: atlas_core, atlas_client, atlas_sdk), each formatted, analyzed
   # and tested against the core built from this checkout (dart/test.sh). atlas_sdk's end-to-end
-  # test needs a running server and skips here.
+  # test runs against an atlas-server built from it too.
   test-dart:
     name: Test (Dart)
     needs: changes
     if: ${{ needs.changes.outputs.test_dart == 'true' }}
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: atlas_test
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: atlas
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U atlas -d atlas_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -288,7 +302,21 @@ jobs:
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
         with:
           sdk: "3.14.1"
+      - name: Start atlas-server
+        run: |
+          cargo build -p atlas-server --release
+          DATABASE_URL=postgres://atlas:atlas@localhost:5432/atlas_test \
+            JWT_SECRET="$(openssl rand -hex 32)" BIND_ADDR=127.0.0.1 PORT=8787 \
+            nohup target/release/atlas-server >"$RUNNER_TEMP/atlas-server.log" 2>&1 &
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8787/health >/dev/null && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/atlas-server.log"
+          exit 1
       - run: dart/test.sh
+        env:
+          ATLAS_TEST_SERVER: http://127.0.0.1:8787
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/atlas-server.log"
 
   # The audits surface advisories without blocking: they often sit in un-updatable transitive
   # deps. Fixable ones go in `overrides` (JS) or a dependency bump, never an ignore list.
