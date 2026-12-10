@@ -49,6 +49,53 @@ class SyncedEntity {
   }
 }
 
+/// SY-S-13: a change the server refused for good, taken out of the queue and undone here.
+class RejectedChange {
+  RejectedChange({
+    required this.opId,
+    required this.kind,
+    required this.entityId,
+    this.field,
+    required this.status,
+    required this.message,
+    required this.atMs,
+  });
+
+  final String opId;
+  final String kind;
+  final String entityId;
+
+  /// The field it set; null for a delete.
+  final String? field;
+
+  /// The HTTP status of the refusal (413: too large).
+  final int status;
+
+  /// The server's message.
+  final String message;
+  final int atMs;
+
+  Map<String, Object?> toJson() => {
+    'op': opId,
+    'kind': kind,
+    'entity': entityId,
+    if (field != null) 'field': field,
+    'status': status,
+    'message': message,
+    'at': atMs,
+  };
+
+  static RejectedChange fromJson(Map j) => RejectedChange(
+    opId: j['op'] as String,
+    kind: j['kind'] as String,
+    entityId: j['entity'] as String,
+    field: j['field'] as String?,
+    status: (j['status'] as num).toInt(),
+    message: j['message'] as String? ?? '',
+    atMs: (j['at'] as num).toInt(),
+  );
+}
+
 /// Everything sync keeps between launches for one account.
 class SyncState {
   SyncState({required this.userId, required this.node});
@@ -66,6 +113,13 @@ class SyncState {
 
   /// SH-1: wire ops no held key opened yet (a shared project's key on its way); opened once it is.
   final locked = <Map<String, Object?>>[];
+
+  /// SY-S-13: the changes the server refused for good, newest first, at most [maxRejected].
+  final rejected = <RejectedChange>[];
+  static const maxRejected = 50;
+
+  /// SY-S-14: queued changes dropped since their project was left, until the notice is cleared.
+  int leftDiscarded = 0;
 
   /// What the app held at the last diff or rebuild: local edits are the differences from it
   /// (a three-way merge, so a remote change merged but not yet shown is never taken for a revert).
@@ -92,6 +146,8 @@ class SyncState {
     },
     'outbox': [for (final o in outbox) o.toJson()],
     if (locked.isNotEmpty) 'locked': locked,
+    if (rejected.isNotEmpty) 'rejected': [for (final r in rejected) r.toJson()],
+    if (leftDiscarded != 0) 'leftDiscarded': leftDiscarded,
   };
 
   static SyncState fromJson(Map j) {
@@ -105,6 +161,8 @@ class SyncState {
       };
     s.outbox.addAll([for (final o in (j['outbox'] as List? ?? const [])) Operation.fromJson(o as Map)]);
     s.locked.addAll([for (final o in (j['locked'] as List? ?? const [])) (o as Map).cast<String, Object?>()]);
+    s.rejected.addAll([for (final r in (j['rejected'] as List? ?? const [])) RejectedChange.fromJson(r as Map)]);
+    s.leftDiscarded = (j['leftDiscarded'] as num?)?.toInt() ?? 0;
     final nodes = [for (final n in (j['nodes'] as List? ?? const [])) n as String];
     Hlc stamp(Object? o) =>
         o is List ? Hlc((o[0] as num).toInt(), (o[1] as num).toInt(), nodes[(o[2] as num).toInt()]) : Hlc.fromJson(o as Map);
@@ -406,6 +464,7 @@ class SyncEngine with Listeners {
   /// the server's, re-stamps the ops it could never take and pushes again, once. Whatever is still
   /// refused stays queued.
   Future<void> _push() async {
+    if (_dropLeft() > 0) await save?.call(state);
     for (var retried = false; ; retried = true) {
       try {
         await _pushBatches();
@@ -474,21 +533,166 @@ class SyncEngine with Listeners {
     return ahead.length;
   }
 
+  /// The ops that can go out now, sealed, 200 at a time; those whose project key has not arrived
+  /// wait in the queue without holding back the rest (SY-S-13).
   Future<void> _pushBatches() async {
-    while (state.outbox.isNotEmpty) {
-      final batch = state.outbox.take(200).toList();
+    final ready = <Operation>[];
+    for (final op in [...state.outbox]) {
+      if (_keyFor(op) != null) ready.add(op);
+    }
+    for (var i = 0; i < ready.length; i += 200) {
+      final ops = ready.sublist(i, (i + 200).clamp(0, ready.length));
       final wire = <Map<String, Object?>>[];
-      final sent = <Operation>[];
-      for (final op in batch) {
-        final k = _keyFor(op);
-        if (k == null) continue;
-        wire.add(await codec.encode(op, k, keyring));
-        sent.add(op);
+      for (final op in ops) {
+        wire.add(await codec.encode(op, _keyFor(op)!, keyring));
       }
-      if (wire.isEmpty) return;
-      await api.push(wire);
-      state.outbox.removeWhere(sent.contains);
+      await _pushSplit(ops, wire);
       await save?.call(state);
+    }
+  }
+
+  /// SY-S-13: pushes [ops]; a refusal for good splits them until the refused op stands alone.
+  Future<void> _pushSplit(List<Operation> ops, List<Map<String, Object?>> wire) async {
+    try {
+      await api.push(wire);
+      final sent = ops.toSet();
+      state.outbox.removeWhere(sent.contains);
+    } on ApiError catch (e) {
+      if (!refusedForGood(e)) rethrow;
+      if (ops.length == 1) {
+        _reject(ops.single, e);
+        return;
+      }
+      final mid = ops.length >> 1;
+      await _pushSplit(ops.sublist(0, mid), wire.sublist(0, mid));
+      await _pushSplit(ops.sublist(mid), wire.sublist(mid));
+    }
+  }
+
+  /// SY-S-13: whether [e] refuses the pushed ops themselves, so pushing them again would fail the
+  /// same way: not the account as a whole, a busy server or a clock running fast.
+  static bool refusedForGood(ApiError e) {
+    final error = e.body is Map ? (e.body as Map)['error'] : null;
+    return switch (e.status) {
+      413 || 422 => true,
+      400 => e.code != 'clock_skew',
+      403 => e.code == null && error != 'account_scheduled_deletion' && error != 'account_disabled',
+      _ => false,
+    };
+  }
+
+  /// Set when a round took an op out of the queue: the next pull rebuilds without it.
+  bool _undo = false;
+
+  void _reject(Operation op, ApiError e) {
+    state.outbox.remove(op);
+    _undo = true;
+    resetPending = true;
+    final project = _projectOf(op.entity, op.entityId);
+    if (project != null && _leftProjects().contains(project)) {
+      state.leftDiscarded++;
+      return;
+    }
+    // One entry per item and reason: an edit is several ops, refused alike.
+    state.rejected.removeWhere((r) => r.entityId == op.entityId && r.status == e.status && r.message == e.message);
+    state.rejected.insert(
+      0,
+      RejectedChange(
+        opId: op.id,
+        kind: op.entity,
+        entityId: op.entityId,
+        field: op.field,
+        status: e.status,
+        message: e.message,
+        atMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    if (state.rejected.length > SyncState.maxRejected) state.rejected.removeRange(SyncState.maxRejected, state.rejected.length);
+    atlasLog('sync: the server refused ${op.entity} ${op.entityId} for good (${e.status} ${e.message}); undone here');
+  }
+
+  /// SY-U-4: removes one rejected change from the list, or all of them.
+  Future<void> dismissRejected([String? opId]) async {
+    opId == null ? state.rejected.clear() : state.rejected.removeWhere((r) => r.opId == opId);
+    await save?.call(state);
+    notifyListeners();
+  }
+
+  /// SY-U-6: clears the notice of changes dropped for projects left.
+  Future<void> dismissLeftDiscarded() async {
+    state.leftDiscarded = 0;
+    await save?.call(state);
+    notifyListeners();
+  }
+
+  /// The shared project whose key seals [kind] entity [id], if any.
+  String? _projectOf(String kind, String id) {
+    final scope = _scopeOf(kind, id);
+    return scope.startsWith('project:') ? scope.substring(8) : null;
+  }
+
+  /// This account's memberships: project id → whether it is active.
+  Map<String, bool> _memberships() {
+    final out = <String, bool>{};
+    for (final e in state.entities.values) {
+      if (e.kind != 'project_member') continue;
+      final f = e.lww.visible;
+      if (f['user_id'] != state.userId) continue;
+      final pid = f['project_id'];
+      if (pid is! String) continue;
+      final active = !e.lww.deleted && f['state'] == 'active';
+      out[pid] = (out[pid] ?? false) || active;
+    }
+    return out;
+  }
+
+  /// SY-S-14: projects this account was a member of and is no longer.
+  Set<String> _leftProjects() => {
+    for (final m in _memberships().entries)
+      if (!m.value) m.key,
+  };
+
+  /// SY-S-14: drops the queued changes to projects this account left; how many.
+  int _dropLeft() {
+    final left = _leftProjects();
+    if (left.isEmpty) return 0;
+    final before = state.outbox.length;
+    state.outbox.removeWhere((op) => left.contains(_projectOf(op.entity, op.entityId)));
+    final n = before - state.outbox.length;
+    state.leftDiscarded += n;
+    return n;
+  }
+
+  /// SY-U-5: the shared projects this account is an active, non-owner member of whose key has not
+  /// reached this device.
+  List<String> keylessProjects() {
+    final out = <String>[];
+    for (final e in state.entities.values) {
+      if (e.kind != 'project_member' || e.lww.deleted) continue;
+      final f = e.lww.visible;
+      final pid = f['project_id'];
+      if (f['user_id'] != state.userId || f['state'] != 'active' || f['role'] == 'owner' || pid is! String) continue;
+      if (keyring.canonicalProjectKey(pid) == null && !out.contains(pid)) out.add(pid);
+    }
+    return out..sort();
+  }
+
+  /// SY-U-5: leaves [projectId] on the server and drops the changes queued for it.
+  Future<void> leaveProject(String projectId) async {
+    await api.removeMember(projectId, state.userId);
+    state.outbox.removeWhere((op) => _projectOf(op.entity, op.entityId) == projectId);
+    await save?.call(state);
+    notifyListeners();
+  }
+
+  /// SY-S-15: drops the merged state and the cursor, keeps the queue, and runs a round that takes
+  /// a fresh snapshot with the queue on top. Throws what kept the round from finishing.
+  Future<void> resync() async {
+    resetPending = true;
+    await sync();
+    if (phase != SyncPhase.idle) {
+      final e = lastError;
+      throw e ?? StateError('sync did not finish');
     }
   }
 
@@ -677,11 +881,20 @@ class SyncEngine with Listeners {
       final reset = resetPending;
       final members = _membersSignature();
       var changed = await _pull() || reset || revived;
+      _undo = false; // the pull above rebuilt from a snapshot without the refused ops
       if (hydrateKeys != null && _membersSignature() != members && await hydrateKeys!()) changed |= await reviveLocked();
       diffLocal(); // edits made while the network was busy
       if (changed) _rebuild();
       await save?.call(state);
       if (state.outbox.isNotEmpty) await _push();
+      if (_undo) {
+        // SY-S-13: an op refused after the pull is undone now, not a round later.
+        await _pull();
+        _rebuild();
+        await save?.call(state);
+      }
+      _undo = false;
+      if (_dropLeft() > 0) await save?.call(state);
       await migrateLegacy();
       phase = SyncPhase.idle;
       lastError = null;

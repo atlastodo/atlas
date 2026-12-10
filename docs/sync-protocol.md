@@ -169,7 +169,12 @@ Errors:
   local clock back to the newest of these, then retry. Ops at or below the limit keep their
   stamps: an earlier push whose response was lost may have stored them.
 - Other `400`, `403` (no permission for an op's project) and `413` (body too large) are
-  permanent for that batch. Nothing was applied. Split the batch to find the op at fault.
+  permanent for that batch. Nothing was applied. Split the batch to find the op at fault. The
+  clients then take that op out of the queue, undo it on the device (the merged state is rebuilt
+  from a snapshot with the rest of the queue on top) and keep it in a list of rejected changes the
+  user can see and dismiss (at most 50), so it never blocks the ops behind it. A `403` that is
+  about the account rather than the ops (one with a `code`, `account_scheduled_deletion`,
+  `account_disabled`), and `401`, `429` and `5xx`, are not permanent: the batch stays queued.
 
 ### `GET /sync/pull?since=<seq>&limit=<n>`
 

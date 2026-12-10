@@ -70,6 +70,9 @@ class Member {
   String get role => raw['role'] as String? ?? 'editor';
   String get state => raw['state'] as String? ?? 'active';
   bool get hasKey => raw['has_key'] == true;
+
+  /// SH-10: the member's account is scheduled for deletion.
+  bool get deletionScheduled => raw['deletion_scheduled'] == true;
   String get name => displayName.isNotEmpty ? displayName : email;
 }
 
@@ -409,6 +412,12 @@ class SharingService {
       await engine.sync();
     }
     return member;
+  }
+
+  /// SH-10: takes over [projectId] when every active owner's account is scheduled for deletion.
+  Future<void> claimOwnership(String projectId) async {
+    await api.claimOwnership(projectId);
+    await engine.sync();
   }
 
   Future<List<Member>> members(String projectId) async => [for (final m in await api.listMembers(projectId)) Member(m)];

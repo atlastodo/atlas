@@ -29,6 +29,64 @@ class UpgradeRequired extends ApiError {
   final int? minProtocol;
 }
 
+/// SY-A-14: `GET /discovery`, client-core's `ServerDiscovery`.
+class ServerDiscovery {
+  const ServerDiscovery({
+    required this.legacy,
+    this.version,
+    required this.protocolVersion,
+    this.minProtocolVersion,
+    this.capabilities = const [],
+    this.apps = const [],
+  });
+
+  /// True when the server predates `/discovery`; the other fields are then assumed.
+  final bool legacy;
+  final String? version;
+  final int protocolVersion;
+  final int? minProtocolVersion;
+  final List<String> capabilities;
+
+  /// The ids of the apps the instance offers.
+  final List<String> apps;
+
+  /// What a server without `/discovery` is taken to be: protocol 1, nothing more, todo only.
+  static const legacyServer = ServerDiscovery(legacy: true, protocolVersion: 1, apps: ['todo']);
+
+  /// Reads a `/discovery` body; anything that is not one (an HTML page, say) is a legacy server.
+  static ServerDiscovery parse(Object? body) {
+    if (body is! Map) return legacyServer;
+    final p = body['protocol_version'];
+    if (p is! int || p < 1) return legacyServer;
+    final min = body['min_protocol_version'];
+    return ServerDiscovery(
+      legacy: false,
+      version: body['version'] is String ? body['version'] as String : null,
+      protocolVersion: p,
+      minProtocolVersion: min is int ? min : null,
+      capabilities: [
+        for (final c in body['capabilities'] as List? ?? const [])
+          if (c is String) c,
+      ],
+      apps: [
+        for (final a in body['apps'] as List? ?? const [])
+          if (a is Map && a['id'] is String && a['version'] is int) a['id'] as String,
+      ],
+    );
+  }
+
+  bool offers(String capability) => capabilities.contains(capability);
+
+  /// Why this server cannot serve a client of [minProtocol] using [app], or null when it can.
+  ServerIncompatibility? incompatibility({int minProtocol = syncProtocol, String app = 'todo'}) {
+    if (protocolVersion < minProtocol) return ServerIncompatibility.tooOld;
+    if (!apps.contains(app)) return ServerIncompatibility.appMissing;
+    return null;
+  }
+}
+
+enum ServerIncompatibility { tooOld, appMissing }
+
 class NetworkError implements Exception {
   NetworkError(this.message);
   final String message;
@@ -225,6 +283,26 @@ class AtlasApi {
     '/auth/login',
     {'email': email, 'password': authHash, 'device_name': ?deviceName, 'install_key': ?installKey},
   );
+
+  /// SY-A-12b: signs in to an account scheduled for deletion and cancels the deletion; answers as
+  /// [login].
+  Future<Map> cancelAccountDeletion(String email, String authHash, {String? deviceName, String? installKey}) async => await request<Map>(
+    'POST',
+    '/auth/account/cancel-deletion',
+    {'email': email, 'password': authHash, 'device_name': ?deviceName, 'install_key': ?installKey},
+  );
+
+  /// SY-A-14: what the server is and offers (`GET /discovery`); a server without the route reads
+  /// as [ServerDiscovery.legacyServer].
+  Future<ServerDiscovery> discovery() async {
+    try {
+      return ServerDiscovery.parse(await request<Object?>('GET', '/discovery'));
+    } on ApiError catch (e) {
+      if (e.status == 404) return ServerDiscovery.legacyServer;
+      rethrow;
+    }
+  }
+
   Future<void> logout() async {
     if (refreshToken == null) return;
     await request<Object?>('POST', '/auth/logout', {'refresh_token': refreshToken});
@@ -279,6 +357,9 @@ class AtlasApi {
 
   Future<void> acceptInvite(String projectId) => request<Object?>('POST', '/projects/$projectId/accept');
   Future<void> declineInvite(String projectId) => request<Object?>('POST', '/projects/$projectId/decline');
+
+  /// SH-10: an active member takes over a project whose owners are all scheduled for deletion.
+  Future<Map> claimOwnership(String projectId) async => await request<Map>('POST', '/projects/$projectId/claim-ownership');
   Future<void> updateMemberRole(String projectId, String userId, String role) =>
       request<Object?>('PATCH', '/projects/$projectId/members/$userId', {'role': role});
 

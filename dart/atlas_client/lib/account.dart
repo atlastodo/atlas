@@ -95,6 +95,14 @@ class LegacyAccount implements Exception {
   String toString() => 'This account predates encryption and cannot sign in.';
 }
 
+/// SY-A-12b: the account is scheduled for deletion; signing in with `restore: true` cancels it.
+class AccountScheduledForDeletion implements Exception {
+  const AccountScheduledForDeletion(this.daysRemaining);
+  final int daysRemaining;
+  @override
+  String toString() => 'This account is scheduled for deletion in $daysRemaining days.';
+}
+
 /// The password does not open the account's keys.
 class WrongPassword implements Exception {
   const WrongPassword();
@@ -194,6 +202,7 @@ Future<AccountSession> signIn(
   required String password,
   String? deviceName,
   String? installKey,
+  bool restore = false,
 }) async {
   email = normalizeEmail(email);
   final saltRes = await api.getSalt(email);
@@ -202,7 +211,18 @@ Future<AccountSession> signIn(
   final salt = saltRes['salt'] as String?;
   if (salt == null) throw StateError('the server sent no salt for this account');
   final derived = await deriveAuthAndMek(password, salt, kdf);
-  final auth = await api.login(email, derived.authHash, deviceName: deviceName, installKey: installKey);
+  final Map auth;
+  try {
+    auth = restore
+        ? await api.cancelAccountDeletion(email, derived.authHash, deviceName: deviceName, installKey: installKey)
+        : await api.login(email, derived.authHash, deviceName: deviceName, installKey: installKey);
+  } on ApiError catch (e) {
+    final body = e.body;
+    if (e.status == 403 && body is Map && body['error'] == 'account_scheduled_deletion') {
+      throw AccountScheduledForDeletion((body['days_remaining'] as num?)?.toInt() ?? 0);
+    }
+    rethrow;
+  }
   if (auth['encrypted_dek'] == null || auth['encrypted_private_key'] == null) throw const LegacyAccount();
   final keys = await openAccountKeys(auth, derived.mek);
   Uint8List? signing;
