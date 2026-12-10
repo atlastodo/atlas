@@ -93,7 +93,8 @@ jobs:
   # pre-release, and neither is latest); the moving `dev` tag follows the dev branch (dev-image.yml).
   docker:
     name: Docker
-    needs: [ci, prepare]
+    # After the binaries: a tag whose build fails publishes no image (and so no `latest`).
+    needs: [ci, prepare, core]
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -136,7 +137,7 @@ jobs:
         run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-ndk
+          tool: cargo-ndk@4.1.2
       - name: Build
         run: scripts/build-core-binaries.sh dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
