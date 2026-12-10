@@ -8,7 +8,8 @@ desktop, the web app tarball and the `atlas-todo` CLI) from
 [atlastodo/atlas-journal](https://github.com/atlastodo/atlas-journal), the `atlas-vault` CLI and
 `secretspec-provider-atlas` from [atlastodo/atlas-vault](https://github.com/atlastodo/atlas-vault);
 each builds on a core release (its core archives, Dart packages or `atlas-client` crate, by tag). The server
-image serves a pinned release of the todo web build (see [Pinning the web app](#pinning-the-web-app)).
+image is the server alone, with no app's web build: Atlas Todo publishes its own image on top of it
+(`ghcr.io/atlastodo/atlas-todo`), and any other web build is served through `STATIC_DIR`.
 Up to 0.1.15 a core release also carried the `atlas` CLI, the SecretSpec provider and
 `@atlastodo/shared`, and up to 0.1.x the npm packages `@atlastodo/client-core` and `@atlastodo/sdk`
 (which Atlas Journal and Atlas Vault still use at 0.1.x).

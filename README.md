@@ -6,12 +6,15 @@
 ![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/atlastodo/atlas/badge)](https://scorecard.dev/viewer/?uri=github.com/atlastodo/atlas)
 
-Atlas is the self-hostable, end-to-end-encrypted core behind
+Atlas is a self-hostable, end-to-end-encrypted sync backend, and the core behind
 [Atlas Todo](https://github.com/atlastodo/atlas-todo): the sync server you run (Rust +
-PostgreSQL), the client core the apps are built on, and an `atlas` command-line tool. Your data is
-encrypted on your devices; the server stores and relays it without being able to read it. Clients
-work fully offline, merge edits per field when they reconnect, and can share encrypted projects
-with other people on the same server.
+PostgreSQL) and the client core apps are built on. Data is encrypted on your devices; the server
+stores and relays it without being able to read it. Clients work fully offline, merge edits per
+field when they reconnect, and can share encrypted projects with other people on the same server.
+
+Core is generic: it knows no app's rules. An app describes itself in an app definition (its kinds
+of entity, which of them belong to a shared project, which fields the server may read, and what a
+commenter may add), and the server enforces that without ever seeing the content.
 
 > **Status: pre-1.0.** Only the latest release gets fixes, and the sync protocol still changes:
 > keep clients and server on recent versions. The encryption has not been independently audited;
@@ -105,13 +108,13 @@ admin API is in [docs/self-hosting.md](./docs/self-hosting.md#accounts-and-admin
 examples, backups, upgrades and closing registration.
 
 Docker (with compose) is the supported way to run the server; the NixOS module is maintained on a
-best-effort basis. The Android, desktop and iOS apps sign in to any server from the _Server URL_
-field on their sign-in screen; see [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo).
+best-effort basis. The Android and desktop apps sign in to any server from the _Server_ field on
+their sign-in screen; see [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo).
 
 ## Getting help
 
 - Questions, self-hosting help and ideas: [Discussions](https://github.com/atlastodo/atlas/discussions).
-- Bugs and concrete feature requests for the server, CLI and packages:
+- Bugs and concrete feature requests for the server and the client core:
   [Issues](https://github.com/atlastodo/atlas/issues/new/choose). App bugs (UI, Android, desktop,
   accessibility) go to [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo/issues).
 - Vulnerabilities: privately, as [SECURITY.md](./SECURITY.md) describes, never in a public issue.
@@ -121,7 +124,7 @@ to expect, and [ROADMAP.md](./ROADMAP.md) where the project is heading.
 
 ## Development
 
-The dev environment is [devenv](https://devenv.sh) (Nix). It provides Rust, Node 26, Bun and
+The dev environment is [devenv](https://devenv.sh) (Nix). It provides Rust, Dart, Node and
 PostgreSQL.
 
 ```sh
@@ -163,7 +166,7 @@ crates/atlas-client   Rust: client core (E2EE, sync, app definitions)
 crates/atlas-bridge   Rust: the client core as a C ABI and WebAssembly, which the apps load
 migrations/           sqlx migrations, the source of truth for the schema
 dart/                 Dart: atlas_core (the bridge binding), atlas_client (sync client), atlas_sdk
-manifests/            JSON app manifests (entity kinds, plaintext fields), bundled by server and clients
+manifests/            JSON app manifests (the kinds and fields the server reads), bundled by server and clients
 test-vectors/         JSON fixtures shared by the Rust and Dart tests
 docker/               Dockerfile and the compose stack (included by compose.yaml)
 nix/                  Nix packages, the NixOS server module and its VM test

@@ -27,9 +27,8 @@ body:
       multiple: true
       options:
         - Android app
-        - iOS app
         - Web app (browser)
-        - Desktop app (Electron)
+        - Linux desktop app
         - Server / self-hosting (Docker)
         - Not sure
   - type: textarea

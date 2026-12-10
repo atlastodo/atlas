@@ -23,16 +23,16 @@ This is a direction, not a schedule. It is maintained by one person in their spa
 
 ## Later, maybe
 
-- Desktop builds for macOS and Windows (the Electron shell is Linux-only today).
-- A published iOS build (it builds today, but needs an Apple developer account to ship).
+- Client core builds for macOS, Windows and iOS, so apps can ship there (today: Android, Linux
+  and the web).
 - A CalDAV bridge that runs on a device, where the keys are ([decision 0002](./docs/decisions/0002-no-caldav.md)).
 
 ## Not planned
 
 - **Server-side features that need plaintext**, such as server-side search, email digests of task
   content or a server-run CalDAV endpoint ([decision 0002](./docs/decisions/0002-no-caldav.md)).
-- **Separate native UIs per platform**; there is one React Native UI
-  ([decision 0005](./docs/decisions/0005-one-react-native-ui.md)).
+- **App-specific logic in core**: an app's rules and UI live in its own repository, on its app
+  definition.
 - **Running several server instances behind a load balancer.** One instance serves a household or
   a small team.
 - **Telemetry or analytics** of any kind.

@@ -11,11 +11,12 @@ records why the main choices were made.
 
 ## Components
 
-The apps (`apps/mobile`, `apps/electron`) live in their own repository,
-[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), on the client core of this one;
-every `apps/` path on this page is in that repository. Core pins nothing of the apps: the todo
-app pins a core release, and its image (`ghcr.io/atlastodo/atlas-todo`) is this server image plus
-its web build.
+Core is a generic encrypted sync backend. The apps live in their own repositories (Atlas Todo in
+[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo)) on the client core of this one,
+and what an app is (its kinds, scopes, plaintext fields and access classes) is its app
+definition, not code here. How an app stores data and keys on a device, and what its screens do,
+are the app's and documented there. Core pins nothing of the apps: an app pins a core release,
+and Atlas Todo's image (`ghcr.io/atlastodo/atlas-todo`) is this server image plus its web build.
 
 | Path                  | Language          | Role                                                                                                                                                                         |
 | --------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -175,7 +176,7 @@ The engine knows no app's rules. A manifest is the server's half of an app: its 
 the fields the server acts on. The client's half is an **app definition**, which the app
 registers at start-up (`registerApp` in `dart/atlas_client/lib/policy.dart`,
 `atlas_client::apps::register_app` in Rust) and which lives in the app's repository (todo's is
-`@atlastodo/todo-core` and `atlas-todo-rules` in atlastodo/atlas-todo):
+`app-definition.json` in atlastodo/atlas-todo, which its app and its CLI both read):
 
 ```json
 {
@@ -321,38 +322,14 @@ write of each field, the tombstones, and every change not yet synced.
 
 ### Local-only mode
 
-The app also runs without an account. With no session it mounts the same `LocalStore` over a
-database of its own (`atlas-local`, next to the per-account `atlas-<userId>` ones), with a
-device id kept in AsyncStorage as the HLC node, and no `SyncClient`, keys or attachment queue
-(`apps/mobile/src/auth/localMode.tsx`). Nothing reaches a server. Since nothing is ever pushed,
-`LocalStore.compactLocal` drops superseded ops from the outbox too, which `compact` must not do
-for an account.
-
-Ops are encrypted only when pushed, so moving local data into an account is a copy: the outbox
-is copied, still unsynced, into the account's database before its store mounts, and the first
-sync encrypts and pushes it like any offline edit (`apps/mobile/src/auth/LocalUpgradeGate.tsx`).
-A new account takes everything. An existing one is asked whether to merge or discard, and never
-takes this device's preferences. Onboarding asks right after its welcome step whether to create
-an account, sign in, or stay on the device.
-
-Syncing a local-only store through a file in a cloud folder is sketched in
-[local-file-sync.md](local-file-sync.md).
-
-### Push, pull and live updates
-
-`SyncClient` runs a cycle: push the outbox, then pull what is new.
-
-- `POST /sync/push` sends a batch of operations. The server validates them and appends them to
-  its log. When it confirms, the client marks them synced.
-- `GET /sync/pull?since=<cursor>` returns the operations after the client's cursor, which is a
-  server sequence number.
-- `GET /sync/ws` is a WebSocket that streams the same pull-shaped messages as other devices
-  push. It only makes delivery faster. The pull stays the source of record.
-- `GET /sync/snapshot` gives a new device the current merged state instead of the whole history.
+The store works with no account too: no keys, no sync client, nothing reaching a server. Ops are
+encrypted only when pushed, so moving local data into an account later is a copy of the outbox
+into the account's store, which the first sync encrypts and pushes like any offline edit. Whether
+and how an app offers this is the app's (Atlas Todo's is in its `spec/sync.md`).
 
 #### The WebSocket
 
-Browsers and React Native cannot set headers on a WebSocket, so the socket authenticates with a
+Browsers cannot set headers on a WebSocket, so the socket authenticates with a
 query parameter that proxies may log. That parameter is never the access token. Before each
 connect the client asks `POST /sync/ws-ticket` for a single-use ticket: 256 random bits, valid
 for 30 seconds, bound to the user and device that asked. The handshake consumes it. A bad, used
@@ -610,13 +587,13 @@ usage in [integrations.md](./integrations.md)).
   `revoked_at` and nulls the wraps (`app_keys` too), so a token string that leaks afterwards opens nothing. A
   password change leaves tokens alone, since the DEK does not change.
 
-### Where a web session is stored
+### Where a session is stored
 
-Native apps keep the session in the OS keychain (`expo-secure-store`). The browser build, which
-the desktop app also runs, stores it in `localStorage`: `session.web.ts` replaces `session.ts`,
-and the two have the same signatures so the auth context is identical everywhere.
+The client core returns the session (the tokens, and the unlocked keys under
+[Key storage on the client](#key-storage-on-the-client)) to the app, which keeps it where its
+platform allows. In a browser that is web storage of some kind, readable by script on the origin.
 
-A token in `localStorage` is readable by any script on the origin, so an XSS bug could take the
+A token in web storage is readable by any script on the origin, so an XSS bug could take the
 refresh token. The usual fix, an httpOnly refresh cookie, is not used. It needs credentialed
 CORS, which does not fit a bring-your-own-server URL and any-origin servers. And when the web app
 and the API are on different subdomains, the cookie would be third-party and subject to browser
@@ -834,8 +811,9 @@ an attacker's parallel hardware some, so the app uses 1 lane. The cost is about 
 WebAssembly on a desktop, 0.2 s in Bouncy Castle on the JVM and 0.7 s in pure JS under Node. A
 mid-range Android phone takes 1 to 2 seconds, about as long as a sign-in should wait.
 
-The web and desktop apps run Argon2id in WebAssembly (hash-wasm), Android in a native module
-(Bouncy Castle, `apps/mobile/modules/atlas-argon2`), and anything else in pure JS.
+Argon2id runs in the Rust client core (the `argon2` crate): natively on Android and Linux, and
+in its WebAssembly build in the browser. The 0.1 TypeScript clients ran it in hash-wasm, Bouncy
+Castle or pure JS.
 
 ### Field values
 
@@ -1152,29 +1130,12 @@ is stored.
 
 ### Key storage on the client
 
-On Android and iOS the unlocked key set lives in the OS keychain with the session. The browser
-and desktop builds keep it as follows (`apps/mobile/src/auth/webKeyStore.ts`).
-
-- Browser: the DEK, private key and signing key are stored only AES-GCM-wrapped under a
-  non-extractable WebCrypto key kept in IndexedDB, and every tab of the origin shares that
-  wrapping key. This keeps the plain keys out of `localStorage`, but it is not protection at
-  rest. The browser stores the wrapping key's bytes in the same profile, so a copy of the profile
-  holds both, and script on the origin can unwrap the keys. The synced data itself sits
-  unencrypted in IndexedDB regardless.
-- Desktop: the key set is sealed with the OS key store through the preload's
-  `atlasDesktop.safeStorage` (macOS Keychain, Windows DPAPI, Secret Service or KWallet on Linux),
-  so a copy of the profile alone does not open it. Script in the app can still ask the bridge to
-  open the keys. Where the bridge answers null, for example Linux without a keyring, the browser
-  wrap is used.
-- Without WebCrypto (`crypto.subtle` exists only in secure contexts) or IndexedDB there is no
-  wrapping key. `seal` answers null, the keys stay in memory, and the app asks for the password
-  after a reload.
-
-The sealed format has two versions: version 1 is AES-GCM under the browser wrapping key over the
-`SessionKeys` JSON with the user id as associated data, and version 2 is the OS key store over
-`{user, keys}`. A session stored before wrapping existed is wrapped on its first read. A key set
-sealed by the browser wrap is sealed again with the OS key store when next saved, or right after
-loading (`session.web.ts`).
+The client core never writes the unlocked key set (the DEK, the private and signing keys) to
+disk. It hands it to the app with the session, and the app keeps it. An app should keep it in the
+platform's key store where there is one (the Android Keystore, the desktop's Secret Service) and
+in a browser wrapped under a non-extractable WebCrypto key. That keeps the plain keys out of web
+storage, but it is not protection at rest from script running in the page. Each app's
+SECURITY.md says what it does; Atlas Todo's is in its `SECURITY.md` and `spec/sync.md` (SY-A-17).
 
 ### Sealed local stores
 

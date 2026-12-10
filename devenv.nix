@@ -33,7 +33,7 @@ in
   #   - PostgreSQL (server database, run as a devenv service)
   #   - assorted quality/tooling
   #
-  # The todo app (apps/mobile, apps/electron) lives in atlastodo/atlas-todo, with its own devenv.
+  # The todo app (apps/flutter) lives in atlastodo/atlas-todo, with its own devenv.
   #
   # `devenv shell` drops you into this env; `devenv up` starts Postgres; the
   # scripts below wrap the common workflows. See README.md for usage.

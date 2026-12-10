@@ -28,7 +28,7 @@ so please don't start on them without asking:
 - Anything that needs the server to read task content (server-side search, a server CalDAV
   endpoint): see [decision 0002](./docs/decisions/0002-no-caldav.md) and
   [0003](./docs/decisions/0003-plaintext-routing-fields.md).
-- A separate native UI for one platform: see [decision 0005](./docs/decisions/0005-one-react-native-ui.md).
+- An app's own rules, screens or kinds in core: they belong in the app's definition and repository.
 - Running several server instances, and telemetry or analytics of any kind.
 - Weakening the sync protocol floor for old clients: see
   [decision 0004](./docs/decisions/0004-protocol-floor-only-rises.md).
@@ -46,8 +46,8 @@ so please don't start on them without asking:
 
 ## Development environment
 
-The environment is defined with [devenv](https://devenv.sh) (Nix). It pins Rust, Node 26,
-Bun 1.4.4, PostgreSQL, sqlx-cli and the other tools.
+The environment is defined with [devenv](https://devenv.sh) (Nix). It pins Rust, Dart, Node,
+PostgreSQL, sqlx-cli and the other tools.
 
 ```sh
 git clone https://github.com/<you>/atlas.git
@@ -74,8 +74,8 @@ dev                    # the server on :8080 with live reload, serving the pinne
 
 ### Without Nix
 
-devenv is the supported setup, but nothing requires it. You need Rust 1.94 or later, Node 26,
-Bun 1.4.4, PostgreSQL 16 or later and [cargo-nextest](https://nexte.st). The server applies its
+devenv is the supported setup, but nothing requires it. You need the Rust of
+`rust-toolchain.toml`, Dart 3, PostgreSQL 16 or later and [cargo-nextest](https://nexte.st). The server applies its
 migrations when it starts, so sqlx-cli is optional.
 
 ```sh
