@@ -101,7 +101,7 @@ Signing up never makes anyone an admin. Create your account, then promote it:
 docker compose exec server atlas-server promote you@example.com
 ```
 
-The admin panel is the Admin section of the todo web app's Settings, shown to admins only; the
+The admin panel is an app's admin screen over the admin API (Atlas Todo: Settings → Admin, shown to admins only); the
 admin API is in [docs/self-hosting.md](./docs/self-hosting.md#accounts-and-admins).
 
 [docs/self-hosting.md](./docs/self-hosting.md) has the full settings reference, reverse-proxy

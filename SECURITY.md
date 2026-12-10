@@ -12,7 +12,7 @@ is released, you are credited in the release notes and the advisory if you want 
 
 ### What happens next
 
-Atlas Todo has one maintainer, who reads every report.
+Atlas has one maintainer, who reads every report.
 
 - **Within 7 days:** an acknowledgement in the advisory.
 - **Within 14 days:** an assessment: whether it is a vulnerability, how severe (CVSS), and a plan.
@@ -26,14 +26,14 @@ Atlas Todo has one maintainer, who reads every report.
 
 ## Supported versions
 
-Atlas Todo is pre-1.0. Only the latest release gets security fixes. Please check that the
+Atlas is pre-1.0. Only the latest release gets security fixes. Please check that the
 problem exists in the latest release (or on `main`) before you report it.
 
 The design and the code have not had an independent security audit.
 
 ## Verifying a release
 
-Release files (the package tarballs) and the container image carry GitHub build provenance
+Release files (the core archives) and the container image carry GitHub build provenance
 attestations, which show they were built by this repository's release workflow from the tagged
 commit. The apps' files (APK, AAB, desktop tarball, web tarball and the apps' CLIs:
 `atlas-todo`, `atlas-journal`, `atlas-vault`, `secretspec-provider-atlas`) are released and
@@ -42,7 +42,7 @@ SecretSpec provider here:
 
 ```sh
 gh attestation verify oci://ghcr.io/atlastodo/atlas:X.Y.Z --repo atlastodo/atlas
-gh attestation verify atlastodo-sdk-X.Y.Z.tgz --repo atlastodo/atlas
+gh attestation verify atlas-core-X.Y.Z-linux-x86_64.tar.gz --repo atlastodo/atlas
 gh attestation verify atlas-todo-X.Y.Z.apk --repo atlastodo/atlas-todo
 gh attestation verify atlas-vault-X.Y.Z-x86_64-unknown-linux-musl --repo atlastodo/atlas-vault
 ```
@@ -69,8 +69,8 @@ released between the rename and the split with `atlastodo/atlas`. Each release a
 
 ## Threat model
 
-Atlas Todo assumes the server may be curious. An operator, or someone who stole a database dump,
-should not be able to read your tasks. It does not assume the server is fully hostile; see
+Atlas assumes the server may be curious. An operator, or someone who stole a database dump,
+should not be able to read your data. It does not assume the server is fully hostile; see
 [Known limitations](#known-limitations).
 
 How the cryptography works is in [docs/architecture.md](./docs/architecture.md#end-to-end-encryption).
@@ -79,10 +79,10 @@ This page lists what it protects.
 ### What the server cannot see
 
 - Every field value is encrypted on the device with AES-256-GCM before it syncs, except an
-  attachment's two blob addresses (below). That covers titles, notes, dates, priorities,
-  recurrence, project, section and label names, comments, reminders, saved filters,
-  preferences, focus sessions and habits, and also which project a task is in, which task a
-  comment, activity or attachment belongs to, and who a task is assigned to.
+  attachment's two blob addresses (below). That covers everything an app stores (in Atlas Todo:
+  titles, notes, dates, priorities, recurrence, names, comments, reminders, filters, preferences,
+  focus sessions and habits), and also the links between items: which project an item is in, which
+  item another belongs to, and who it is assigned to.
 - What kind of item a change is about, and which field it changes: the server sees a todo item
   as a sealed entity of a project or of nobody, and a field as an opaque tag that differs per
   item ([decision 0006](./docs/decisions/0006-opaque-sync-metadata.md)).
@@ -177,7 +177,7 @@ you first saw them.
 
 ### API tokens
 
-An API token (Settings → API tokens) holds a key that opens your account's DEK, so whoever
+An API token (made in an app, e.g. Atlas Todo's Settings → API tokens) holds a key that opens your account's DEK, so whoever
 holds it can read and change everything you can, as plaintext, on their own machine. The server
 still cannot. It stores only a hash of the token's auth value and the keys wrapped under a secret
 it never receives.
@@ -237,8 +237,8 @@ instead of a password. Details in [docs/architecture.md](./docs/architecture.md#
   the device, so the server holds a passkey's public key and a wrapped root it cannot open.
   Passkeys without PRF are refused.
 - A passkey-only account has no password at all. Its recovery phrase is the fallback, and a
-  recovery sets a password. Where passkeys do not work (iOS and the desktop app today), such an
-  account cannot sign in.
+  recovery sets a password. Where an app offers no passkeys (Atlas Todo's Linux desktop app), such
+  an account cannot sign in.
 - Actions that need your password (changing it, a new recovery phrase, deleting the account,
   adding or removing a passkey) take a fresh passkey confirmation instead: a single-use proof that
   expires after five minutes. A session opened with an API token cannot reach any passkey route.
@@ -283,9 +283,8 @@ to any server that names it, so a hostile server cannot downgrade a sign-in to t
 - The server no longer checks that a task's assignee is a member of its project; the apps show
   only members.
 - Data on a device is the app's to protect. The client core keeps synced data decrypted in the
-  app's local store and the unlocked keys wherever the app puts them; without a store that seals
-  values (see [Sealed local stores](./docs/architecture.md#sealed-local-stores)) that relies on
-  the app sandbox and device encryption. Each app's SECURITY.md says how it stores data, the
+  app's local store and the unlocked keys wherever the app puts them, which relies on the app's
+  own sealing, the app sandbox and device encryption. Each app's SECURITY.md says how it stores data, the
   session and the keys, and how it handles the recovery phrase on screen and on the clipboard
   ([Atlas Todo's](https://github.com/atlastodo/atlas-todo/blob/main/SECURITY.md)). See also
   [the architecture notes](./docs/architecture.md#key-storage-on-the-client).

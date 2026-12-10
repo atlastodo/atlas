@@ -1,18 +1,11 @@
 # Roadmap
 
-Atlas Todo is a to-do app whose server cannot read your data, that you can run yourself, and that
-works offline on every device you use. Everything below serves that; a feature that needs the
-server to see plaintext is out, however useful.
+Atlas is a sync backend whose server cannot read your data, that you can run yourself, and that
+works offline on every device. Everything below serves that; a feature that needs the server to
+see plaintext is out, however useful. Each app built on it keeps its own roadmap (Atlas Todo's:
+[atlastodo/atlas-todo ROADMAP.md](https://github.com/atlastodo/atlas-todo/blob/main/ROADMAP.md)).
 
 This is a direction, not a schedule. It is maintained by one person in their spare time.
-
-## Next
-
-- **Google Play, public:** finish the closed test and open the listing
-  ([help test it](https://github.com/atlastodo/atlas-todo#help-test-it-on-android)).
-- **Encrypted export:** a password-protected backup file next to today's plaintext JSON export.
-- **Accessibility:** the gaps in the app repository's [ACCESSIBILITY.md](https://github.com/atlastodo/atlas-todo/blob/main/ACCESSIBILITY.md#known-gaps).
-- **Importers:** more sources next to TickTick and Todoist, as people ask for them.
 
 ## Before 1.0
 
@@ -29,7 +22,7 @@ This is a direction, not a schedule. It is maintained by one person in their spa
 
 ## Not planned
 
-- **Server-side features that need plaintext**, such as server-side search, email digests of task
+- **Server-side features that need plaintext**, such as server-side search, email digests of
   content or a server-run CalDAV endpoint ([decision 0002](./docs/decisions/0002-no-caldav.md)).
 - **App-specific logic in core**: an app's rules and UI live in its own repository, on its app
   definition.

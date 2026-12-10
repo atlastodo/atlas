@@ -206,7 +206,7 @@ Compose builds `DATABASE_URL` from the `POSTGRES_*` values and pins `PORT=8080` 
 | `BIND_ADDR`                                                     | `0.0.0.0`                                               | Listening address, any IPv4 or IPv6 address: `127.0.0.1` for localhost only, `::` for every interface (IPv4 too, unless the host sets `net.ipv6.bindv6only`). Pinned to `0.0.0.0` under compose; use `PORT_BIND` there.                                                                                                    |
 | `RUST_LOG`                                                      | `info` in the image, `atlas_server=info,warn` otherwise | Log filter, in `tracing` EnvFilter syntax.                                                                                                                                                                                                                                                                                 |
 | `STATIC_DIR`                                                    | `/app/dist` if that directory exists                    | The web app to serve. Core's image has none; the Atlas Todo image sets it. Without it the server is API only.                                                                                                                                                                                                              |
-| `CORS_ALLOWED_ORIGINS`                                          | any origin                                              | Comma-separated exact origins. Auth uses a bearer header, not cookies, so any origin is safe. If you set a list, include `app://atlas-todo` for the desktop app.                                                                                                                                                           |
+| `CORS_ALLOWED_ORIGINS`                                          | any origin                                              | Comma-separated exact origins. Auth uses a bearer header, not cookies, so any origin is safe. If you set a list, include the web app's origin (desktop and Android apps are not browsers and send none).                                                                                                                                                           |
 | `ACCESS_TOKEN_TTL_SECONDS`                                      | `900`                                                   | Access token lifetime (15 minutes).                                                                                                                                                                                                                                                                                        |
 | `REFRESH_TOKEN_TTL_SECONDS`                                     | `2592000`                                               | Refresh token lifetime (30 days).                                                                                                                                                                                                                                                                                          |
 | `SIGNUP_ENABLED`                                                | `true`                                                  | `false` refuses new accounts. Existing accounts can still sign in, and a signup invite still admits one person. Once the admin panel's toggle has been used, it overrides this value.                                                                                                                                      |
@@ -275,7 +275,7 @@ A passkey is bound to that domain (the WebAuthn "relying party ID") for good: ch
 leaves every registered passkey unusable, and their owners sign in with a password or the recovery
 phrase instead. Every web origin that offers passkeys must be `https://` on that domain or a
 subdomain, and must be listed in `WEBAUTHN_ORIGINS` when it is not the domain itself. For local
-development, `WEBAUTHN_RP_ID=localhost` with `WEBAUTHN_ORIGINS=http://localhost:8081` works over
+development, `WEBAUTHN_RP_ID=localhost` with `WEBAUTHN_ORIGINS=http://localhost:8082` works over
 plain HTTP. `GET /discovery` lists the `passkeys` capability while they are on; the apps offer
 passkeys only then.
 
@@ -284,10 +284,9 @@ unlocks the account's keys: current Chrome, Edge, Safari and Firefox with Google
 iCloud Keychain, Windows Hello (Windows 11), 1Password, Bitwarden or a FIDO2 security key. The app
 says so when an authenticator cannot. The server never sees the key material.
 
-**Desktop app.** The desktop app runs from its own `app://atlas-todo` origin, which no WebAuthn
-relying party can match, so it does not offer passkeys: sign in there with the password (an
-account can have both). **iOS** is not supported yet; a passkey-only account cannot sign in on
-iOS.
+**Apps without passkeys.** An app offers passkeys only where its platform can (Atlas Todo: on
+Android and the web, not on the Linux desktop app). There, sign in with the password (an account
+can have both); a passkey-only account cannot sign in.
 
 **Android.** The Android app uses Credential Manager, which only lets an app use a domain's
 passkeys when the domain vouches for the app through Digital Asset Links. Set both:
@@ -428,7 +427,7 @@ The server pings WebSocket clients every 30 seconds, so nginx's default read tim
   its account exists: otherwise whoever registers it first is promoted at the next restart. On an
   instance for a known group, close registration and admit people with signup invites.
 
-- The admin panel is the Admin section of Settings (shown only to admins). It lists accounts; an admin can promote,
+- The admin panel is an app's admin screen over the admin API (Atlas Todo: Settings → Admin, shown only to admins). It lists accounts; an admin can promote,
   disable, delete or sign out a user. It also shows bug reports and the audit log, and holds the instance settings.
 - To close registration, use the toggle in the admin panel or `SIGNUP_ENABLED=false`. To admit
   one person to a closed instance, create a signup invite in the admin panel.

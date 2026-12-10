@@ -38,8 +38,8 @@ so please don't start on them without asking:
 - Issues labelled [`good first issue`](https://github.com/atlastodo/atlas/labels/good%20first%20issue)
   are small and self-contained; [`help wanted`](https://github.com/atlastodo/atlas/labels/help%20wanted)
   ones are bigger.
-- Translations: improving a catalog, or adding a language
-  ([Adding or changing UI text](#adding-or-changing-ui-text)), needs no Rust and little setup.
+- Translations live with the apps (Atlas Todo's: its
+  [CONTRIBUTING](https://github.com/atlastodo/atlas-todo/blob/main/CONTRIBUTING.md#adding-or-changing-ui-text)).
 - Docs: anything in the self-hosting guide that tripped you up is worth a fix.
 - Not code: testing a pre-release (a `-rc` Docker tag), reproducing someone else's bug report,
   or answering a question in Discussions all help.
@@ -59,7 +59,7 @@ cp .env.example .env   # set JWT_SECRET (openssl rand -hex 32)
 devenv shell           # enter the environment
 devenv up              # start PostgreSQL; leave it running in its own terminal
 db:migrate             # apply the migrations
-dev                    # the server on :8080 with live reload, serving the pinned web app
+dev                    # the server on :8080 with live reload (the API; a web app with STATIC_DIR)
 ```
 
 - The first `devenv shell` builds sqlx-cli from source, which takes about a minute.
@@ -114,7 +114,7 @@ All of these run inside `devenv shell` (without it, see [Without Nix](#without-n
 
 | Script                   | What it does                                                          |
 | ------------------------ | --------------------------------------------------------------------- |
-| `dev`                    | the server (cargo watch) on :8080, serving the pinned web app         |
+| `dev`                    | the server (cargo watch) on :8080; a web app too with `STATIC_DIR`    |
 | `deps:update`            | refresh what Dependabot can't (the Nix and devenv locks, Cargo.lock)  |
 | `db:migrate`, `db:reset` | apply or reset the migrations                                         |
 | `test:all`               | every test suite (see below)                                          |
@@ -215,8 +215,9 @@ Fixable advisories are fixed with a dependency bump, not ignored.
 
 The app's _Report a problem_ screen sends a report to the server it is connected to. It shows up
 in that server's admin panel, not in this repository. To report a bug in Atlas itself, open a
-GitHub issue: here for the server, the CLI and the packages, in
-[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo/issues) for the app.
+GitHub issue: here for the server and the client core, in
+[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo/issues) for the app and its
+`atlas-todo` CLI.
 
 ## License
 

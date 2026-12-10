@@ -1,8 +1,8 @@
 # Architecture
 
-Atlas Todo is local-first. Each client keeps a full copy of its user's data and edits it
-offline. The server stores and relays encrypted edits between devices and between the members
-of a shared project. It never needs to read the content.
+Atlas is a local-first sync backend. Each client of an app built on it keeps a full copy of its
+user's data and edits it offline. The server stores and relays encrypted edits between devices and
+between the members of a shared project. It never needs to read the content.
 
 This page is the reference for how things work. [SECURITY.md](../SECURITY.md) says what is and
 is not protected, [self-hosting.md](./self-hosting.md) covers running a server,
@@ -39,8 +39,7 @@ desktop, and through the WebAssembly build in the browser. The app's own domain 
 store live in its repository.
 
 Up to 0.1.x the clients were a React Native + Expo app with an Electron shell on the TypeScript
-client core (`@atlastodo/client-core`), which Atlas Journal and Atlas Vault still use at 0.1.x. Some
-sections below name a TypeScript file of that core where the Rust or Dart one has the same role.
+client core (`@atlastodo/client-core`), which Atlas Journal and Atlas Vault still use at 0.1.x.
 
 ## Data model
 
@@ -258,9 +257,9 @@ proxy, and a well-known path at the origin root could belong to something else t
 
 The client's discovery call (`crates/atlas-client/src/discovery.rs`, `api.dart`) reads it. A server that predates the endpoint answers
 404, or the web app's HTML in its place, and counts as legacy: protocol 1, no capabilities, todo.
-`assertServerCompatible` checks a minimum protocol, capabilities and apps and throws
-`ServerIncompatibleError`; the app runs it before signing in or up (`auth/serverCompat.ts`) and
-says the server must be updated, or does not offer the app.
+The client checks a minimum protocol, capabilities and apps against it before signing in or up
+(`ServerIncompatibility` in `api.dart`), so an app can say the server must be updated, or that it
+does not offer the app.
 
 ## Hybrid logical clock and last-writer-wins
 
@@ -310,22 +309,12 @@ What this means in practice:
 
 ### On the device
 
-The local store (`crates/atlas-client/src/store.rs`; the app's own in its repository) is the client's source of truth. A local edit:
-
-1. gets an HLC stamp,
-2. updates the in-memory read model at once, so the UI never waits for the network,
-3. is written to the persistent op log (SQLite or IndexedDB) and queued in the outbox.
-
-On start-up the store replays its persisted log to rebuild the read model. Once most of the log
-is superseded, it rewrites the log in one transaction to what the state needs: the winning
-write of each field, the tombstones, and every change not yet synced.
-
-### Local-only mode
-
-The store works with no account too: no keys, no sync client, nothing reaching a server. Ops are
-encrypted only when pushed, so moving local data into an account later is a copy of the outbox
-into the account's store, which the first sync encrypts and pushes like any offline edit. Whether
-and how an app offers this is the app's (Atlas Todo's is in its `spec/sync.md`).
+The app keeps its data where and how it likes; the client core's sync engine
+(`dart/atlas_client/lib/engine.dart`) works from the app's store and its own sync state (the last
+synced baseline and the queue of ops not yet acknowledged). A local edit gets an HLC stamp, and the
+engine pushes it at the next round; ops are encrypted only when pushed. Whether an app works with
+no account, and how it keeps its data on the device, are the app's (Atlas Todo's are in its
+`spec/sync.md`).
 
 #### The WebSocket
 
@@ -402,8 +391,7 @@ only read the caller's own partition, and every op they serve names its `pushed_
 Rows written before protocol 7 keep their real kinds, field names and plaintext links. The server
 refuses new writes to those kinds but keeps reading them: revocation, the accept backfill, blob
 liveness and retention follow their plaintext links as before, until the client that holds them
-re-encodes them and drops them (`GET /sync/legacy/keys`, `POST /sync/legacy/drop`;
-`client-core/src/legacy.ts`). Project creators, which authorize a project's first share, are
+re-encodes them and drops them (`GET /sync/legacy/keys`, `POST /sync/legacy/drop`). Project creators, which authorize a project's first share, are
 recorded in `project_creators` on the first write, so no op has to be kept for them.
 
 #### One lock for sync writes
@@ -591,10 +579,10 @@ usage in [integrations.md](./integrations.md)).
 
 The client core returns the session (the tokens, and the unlocked keys under
 [Key storage on the client](#key-storage-on-the-client)) to the app, which keeps it where its
-platform allows. In a browser that is web storage of some kind, readable by script on the origin.
+platform allows; each app's SECURITY.md says where (Atlas Todo: its `SECURITY.md`, SY-A-17).
 
-A token in web storage is readable by any script on the origin, so an XSS bug could take the
-refresh token. The usual fix, an httpOnly refresh cookie, is not used. It needs credentialed
+In a browser, whatever the app keeps is reachable by script on the origin while the page is open,
+so an XSS bug could use the refresh token. The usual fix, an httpOnly refresh cookie, is not used. It needs credentialed
 CORS, which does not fit a bring-your-own-server URL and any-origin servers. And when the web app
 and the API are on different subdomains, the cookie would be third-party and subject to browser
 blocking. The remaining risk is limited by refresh-token reuse detection, a Content-Security-Policy
@@ -1068,21 +1056,10 @@ must not come back when it does.
 
 #### On the client
 
-The upload queue (`packages/client-core/src/attachments.ts`) is durable and local to the device,
-and never a syncable field:
-
-- It encrypts when a file is queued and uploads the blob first, one at a time.
-- After the first settled upload attempt it releases the metadata op to the ordinary sync outbox.
-- Terminal answers (400, 404, 405, 409, 413, and 403 with a live task) mark the entry failed.
-  Transient ones back off exponentially.
-- An uploaded blob keeps its `stored` entry until the server acknowledged the metadata, and is
-  uploaded again if the last upload is older than `BLOB_REFRESH_MS`, because the server collects
-  unreferenced blobs after a grace period of at least a day.
-
-A file is read in ranges and encrypted as it is read. On the web the ciphertext waits as a `Blob`
-in IndexedDB, outside the JS heap, and `fetch` streams it as the request body. On Android and iOS
-it waits in SQLite and goes up from one buffer, since React Native cannot stream a request body.
-Downloads are decrypted chunk by chunk and the hash is checked again.
+The client core encrypts and decrypts a blob in chunks (`crates/atlas-client/src/crypto/blob.rs`, `dart/atlas_client/lib/crypto/blob.dart`),
+checking the hash again after a download. Queueing uploads, retrying them and keeping a blob alive
+until its metadata op is acknowledged are the app's; the server collects an unreferenced blob after
+a grace period of at least a day, so an app re-uploads one whose metadata waited longer.
 
 ### Recovery
 
@@ -1138,20 +1115,6 @@ platform's key store where there is one (the Android Keystore, the desktop's Sec
 in a browser wrapped under a non-extractable WebCrypto key. That keeps the plain keys out of web
 storage, but it is not protection at rest from script running in the page. Each app's
 SECURITY.md says what it does; Atlas Todo's is in its `SECURITY.md` and `spec/sync.md` (SY-A-17).
-
-### Sealed local stores
-
-The persistent op log holds what the store merged, values already decrypted. A client that
-locks, such as a password manager, must not leave them readable on disk while locked, so
-client-core offers `sealPersistence(inner, key)` (`packages/client-core/src/sealedPersistence.ts`):
-any backend (SQLite, IndexedDB, memory) with each `set` op's value, and each stored bootstrap
-repair's, kept as a v2 field envelope under `key` with the key id `local-v1` (never a wire key id,
-and bound to its entity, field and scope like a wire envelope). Op ids, entities, entity ids, field
-names, clocks and the cursor stay as they are: the metadata the server sees anyway. The key comes
-from `deriveLocalStoreKey(appKey, userId)` (HKDF-SHA256, info `atlas-local-store-v1`), so it is
-held only while the app key is, and a locked client cannot read its own store. A store that does
-not open under the key (another key, tampering, or written unsealed) fails to load with
-`SealedStoreError`; the client starts it over. Attachment queue rows are not sealed.
 
 ## What stays readable
 

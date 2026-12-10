@@ -1,8 +1,8 @@
 # Integrations: API tokens, the apps' CLIs and n8n
 
-Atlas Todo stores your tasks end-to-end encrypted, and the server cannot read them. So an
-integration cannot just call a REST endpoint with a token: whatever reads or writes tasks has to
-decrypt them itself. Atlas does this with three pieces:
+An Atlas server stores every app's data end-to-end encrypted and cannot read it. So an
+integration cannot just call a REST endpoint with a token: whatever reads or writes the data has
+to decrypt it itself (for Atlas Todo, its tasks). Atlas does this with three pieces:
 
 - An **API token** carries a key as well as a credential. You create it in the app, which wraps a
   copy of your account keys under a secret the server never sees.
@@ -109,7 +109,7 @@ services:
       ATLAS_TZ: Europe/Copenhagen
       ATLAS_STATE_DIR: /home/node/.n8n/atlas # optional: faster runs
     volumes:
-      - ./atlas-X.Y.Z-x86_64-unknown-linux-musl:/usr/local/bin/atlas:ro
+      - ./atlas-todo-X.Y.Z-x86_64-unknown-linux-musl:/usr/local/bin/atlas-todo:ro
 ```
 
 ### Recipes
