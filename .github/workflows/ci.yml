@@ -255,7 +255,7 @@ jobs:
           tool: wasm-bindgen@0.2.130
           fallback: none
       - name: Install binaryen (wasm-opt)
-        run: sudo apt-get install -y --no-install-recommends binaryen
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen
       # The core per Android ABI, with the runner's NDK.
       - name: Install the Android Rust targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
