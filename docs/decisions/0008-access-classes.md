@@ -24,9 +24,12 @@ Every op carries an **access class**, a value core defines and apps choose per k
 The app definition names each kind's class (`"access": "contribute"`, default `edit`), so which
 kinds are contributions is the app's change alone. The server reads only the class on the op.
 
-The server pins an entity's class and author the first time a `contribute` op of it arrives
-(`contributions`), and every op it serves carries the class from that record, not the pusher's
-claim. A receiving client opens the op and drops it when it is marked `contribute` but the
+The server pins an entity's class and author in the scope the op was authorized against (the
+project, or the author's own data) the first time a `contribute` op of it arrives there
+(`contributions`). Every op it serves carries the class from the record for the scope the entity
+has in the receiving account, not the pusher's claim, so a pin made in one project never reaches
+an entity of the same id held elsewhere (an id an attacker learned, or the key-trust record's,
+which every account shares). A move takes the record to the new scope. A receiving client opens the op and drops it when it is marked `contribute` but the
 definition says its real kind is `edit`: the server let a mere member write it. The reverse, an
 `edit` op of a contribute kind, passed the stricter check and is kept, so an older client's
 editors keep working.

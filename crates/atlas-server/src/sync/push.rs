@@ -662,9 +662,12 @@ fn check_batch(
 /// Whose contributions a batch touches (decision 0008): the recorded authors of its `contribute`
 /// entities, which of the rest someone else already holds, and which the batch makes its caller's.
 struct Contributions {
-    authors: HashMap<Uuid, Uuid>,
-    held_by_others: std::collections::HashSet<Uuid>,
-    to_pin: Vec<Uuid>,
+    /// Recorded authors by (entity, scope key).
+    authors: HashMap<(Uuid, Uuid), Uuid>,
+    /// (entity, project) pairs another account holds.
+    held_by_others: std::collections::HashSet<(Uuid, Uuid)>,
+    /// (entity, scope) records the batch makes its caller's.
+    to_pin: Vec<(Uuid, Option<Uuid>)>,
 }
 
 impl Contributions {
@@ -681,15 +684,7 @@ impl Contributions {
         ids.sort_unstable();
         ids.dedup();
         let authors = crate::sync::access::authors(tx, &ids).await?;
-        let unpinned: Vec<Uuid> = ids
-            .iter()
-            .copied()
-            .filter(|id| !authors.contains_key(id))
-            .collect();
-        let held_by_others = crate::sync::access::held_by_others(tx, caller, &unpinned)
-            .await?
-            .into_iter()
-            .collect();
+        let held_by_others = crate::sync::access::held_by_others(tx, caller, &ids).await?;
         Ok(Self {
             authors,
             held_by_others,
@@ -697,50 +692,43 @@ impl Contributions {
         })
     }
 
-    /// Whether `op`'s entity is a contribution of someone else's, or one that exists already.
-    fn someone_elses(&self, op: &WireOperation, caller: Uuid) -> bool {
-        match self.authors.get(&op.entity_id) {
-            Some(author) => *author != caller,
-            None => self.held_by_others.contains(&op.entity_id),
+    fn mark(&mut self, op: &WireOperation, caller: Uuid, scope: Option<Uuid>) {
+        let key = crate::sync::access::scope_key(scope, caller);
+        let entry = (op.entity_id, scope);
+        if !self.authors.contains_key(&(op.entity_id, key)) && !self.to_pin.contains(&entry) {
+            self.to_pin.push(entry);
         }
     }
 
-    fn mark(&mut self, op: &WireOperation) {
-        if !self.authors.contains_key(&op.entity_id) && !self.to_pin.contains(&op.entity_id) {
-            self.to_pin.push(op.entity_id);
-        }
-    }
-
-    /// A `contribute` op in a project: a commenter writes only their own; an editor or owner any,
-    /// and claims one that has no record.
+    /// A `contribute` op in project `pid`: a commenter writes only their own; an editor or owner
+    /// any, and claims one that has no record there. Only `pid`'s record and holders count, so an
+    /// entity of the same id elsewhere is out of reach.
     fn check(
         &mut self,
         op: &WireOperation,
         caller: Uuid,
+        pid: Uuid,
         members: &ProjectMembers,
     ) -> AppResult<()> {
         if op.entity != WireKind::TodoSealed || op.access != Access::Contribute {
             return Ok(());
         }
-        if self.someone_elses(op, caller) {
-            if !members.is_shared() {
-                return Ok(());
-            }
+        let someone_elses = match self.authors.get(&(op.entity_id, pid)) {
+            Some(author) => *author != caller,
+            None => self.held_by_others.contains(&(op.entity_id, pid)),
+        };
+        if someone_elses && members.is_shared() {
             members.require_role(caller, Role::Editor)?;
         }
-        self.mark(op);
+        self.mark(op, caller, Some(pid));
         Ok(())
     }
 
-    /// A `contribute` op under the account's own key: recorded as the caller's only when nobody
-    /// else holds the entity, so a later share cannot hand it a borrowed author.
-    fn check_personal(&mut self, op: &WireOperation) {
-        if op.entity == WireKind::TodoSealed
-            && op.access == Access::Contribute
-            && !self.authors.contains_key(&op.entity_id)
-            && !self.held_by_others.contains(&op.entity_id)
-        {
-            self.mark(op);
+    /// A `contribute` op under the account's own key: recorded as the caller's own, which only
+    /// the caller's partition ever reads.
+    fn check_personal(&mut self, op: &WireOperation, caller: Uuid) {
+        if op.entity == WireKind::TodoSealed && op.access == Access::Contribute {
+            self.mark(op, caller, None);
         }
     }
 }
@@ -769,6 +757,8 @@ async fn authorize(
     let mut contributions = Contributions::load(tx, caller, ops).await?;
     let mut revocations: Vec<Revocation> = Vec::new();
     let mut moved: Vec<Uuid> = Vec::new();
+    // (entity, old scope, new scope) of each move, for the contribution records to follow.
+    let mut moves: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = Vec::new();
     let mut fan_targets: Vec<Vec<Uuid>> = Vec::with_capacity(ops.len());
     // Per op, for a sealed entity: the scopes it was authorized against (see `bind_to_recipients`).
     let mut authorized: Vec<Vec<Uuid>> = Vec::with_capacity(ops.len());
@@ -797,9 +787,9 @@ async fn authorize(
                 targets = members.active_ids();
                 allowed.push(pid);
             }
-            contributions.check(op, caller, members)?;
+            contributions.check(op, caller, pid, members)?;
         } else {
-            contributions.check_personal(op);
+            contributions.check_personal(op, caller);
         }
 
         // An entity moving out of a shared project: the old project's members get the move too,
@@ -808,6 +798,7 @@ async fn authorize(
             if let Some((winner, move_op, old)) = scopes.move_of(ops, op.entity_id)? {
                 if winner == i {
                     moved.push(op.entity_id);
+                    moves.push((op.entity_id, old, move_op.scope));
                     if let Some(old) = old {
                         let old_members = project_members(tx, &mut members_cache, old).await?;
                         if old_members.is_shared() {
@@ -836,6 +827,9 @@ async fn authorize(
         authorized.push(allowed);
     }
     bind_to_recipients(tx, ops, &authorized, &mut fan_targets, &mut revocations).await?;
+    for (entity_id, old, new) in moves {
+        crate::sync::access::follow_move(tx, caller, entity_id, old, new).await?;
+    }
     crate::sync::access::pin(tx, caller, &contributions.to_pin).await?;
     Ok(FanOut {
         targets: fan_targets,

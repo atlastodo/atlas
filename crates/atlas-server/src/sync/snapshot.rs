@@ -246,6 +246,6 @@ pub(super) async fn keys_ops(
             }
         }
     }
-    super::access::stamp(conn, &mut ops).await?;
+    super::access::stamp(conn, user, &mut ops).await?;
     Ok(ops)
 }

@@ -443,8 +443,8 @@ pub(super) async fn apply_live(
         batch.ops.push((*op).clone());
         batch.cursor = batch.cursor.max(*seq);
     }
-    for batch in batches.values_mut() {
-        super::access::stamp(tx, &mut batch.ops).await?;
+    for (user, batch) in batches.iter_mut() {
+        super::access::stamp(tx, *user, &mut batch.ops).await?;
     }
     Ok((seqs, batches))
 }

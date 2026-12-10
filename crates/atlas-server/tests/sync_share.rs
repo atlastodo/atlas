@@ -2188,3 +2188,132 @@ async fn a_co_member_cannot_write_into_entities_held_outside_the_shared_project(
         Some(json!("private item"))
     );
 }
+
+/// Decision 0008: a contribution is recorded in the project its op was authorized against. A
+/// member of another project pushing `contribute` ops of ids they learned (a task of someone
+/// else's, the key-trust record's fixed id) pins them in their own project only: every other
+/// account's copy is still served as the edit class.
+#[tokio::test]
+async fn a_contribution_pin_stays_in_its_project() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let bob = new_user(&control).await;
+    let eve = new_user(&control).await;
+    let mallory = new_user(&control).await;
+    let pid = Uuid::now_v7().to_string();
+    let tid = Uuid::now_v7().to_string();
+    let trust = "00000000-0000-4000-8000-00000000e2ee";
+
+    push(
+        &control,
+        &alice.token,
+        vec![project_op(&pid, "name", json!("P"), 100)],
+    )
+    .await;
+    push(
+        &control,
+        &alice.token,
+        vec![
+            item(&tid, &pid, "title", json!("orig"), 200),
+            personal(trust, "trust", json!("alice-trust"), 200),
+        ],
+    )
+    .await;
+    invite_and_accept(&control, &alice, &bob, &pid, "editor").await;
+
+    let qid = Uuid::now_v7().to_string();
+    push(
+        &control,
+        &eve.token,
+        vec![project_op(&qid, "name", json!("Q"), 100)],
+    )
+    .await;
+    invite_and_accept(&control, &eve, &mallory, &qid, "editor").await;
+    assert_eq!(
+        push(
+            &control,
+            &eve.token,
+            vec![
+                contribution(&tid, &qid, "title", json!("pin"), 300),
+                contribution(trust, &qid, "trust", json!("pin"), 300),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    for user in [&alice, &bob] {
+        let ops = partition_ops(&control, user).await;
+        let theirs: Vec<&Value> = ops
+            .iter()
+            .filter(|o| o["entity_id"] == tid.as_str() || o["entity_id"] == trust)
+            .collect();
+        assert!(!theirs.is_empty());
+        for o in theirs {
+            assert_eq!(o.get("access"), None, "{o}");
+        }
+    }
+    // Eve's own copies are hers to mark.
+    let eves = partition_ops(&control, &eve).await;
+    assert!(eves
+        .iter()
+        .any(|o| o["entity_id"] == tid.as_str() && o["access"] == "contribute"));
+}
+
+/// Decision 0008: an editor moving a member's comment to another project takes its record along,
+/// so it stays a contribution there.
+#[tokio::test]
+async fn a_moved_contribution_stays_one() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let carol = new_user(&control).await;
+    let bob = new_user(&control).await;
+    let pid = Uuid::now_v7().to_string();
+    let rid = Uuid::now_v7().to_string();
+    let cid = Uuid::now_v7().to_string();
+
+    push(
+        &control,
+        &alice.token,
+        vec![
+            project_op(&pid, "name", json!("P"), 100),
+            project_op(&rid, "name", json!("R"), 100),
+        ],
+    )
+    .await;
+    invite_and_accept(&control, &alice, &carol, &pid, "commenter").await;
+    invite_and_accept(&control, &alice, &bob, &rid, "editor").await;
+    assert_eq!(
+        push(
+            &control,
+            &carol.token,
+            vec![contribution(&cid, &pid, "body", json!("hi"), 300)],
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![contribution(&cid, &rid, "body", json!("hi"), 400)],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    for user in [&alice, &bob] {
+        let ops = partition_ops(&control, user).await;
+        let comment: Vec<&Value> = ops
+            .iter()
+            .filter(|o| o["entity_id"] == cid.as_str())
+            .collect();
+        assert!(!comment.is_empty());
+        assert!(
+            comment.iter().all(|o| o["access"] == "contribute"),
+            "{comment:?}"
+        );
+    }
+}

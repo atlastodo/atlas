@@ -133,7 +133,7 @@ pub(super) async fn ops_page(
         .into_iter()
         .map(OpRow::into_operation)
         .collect::<AppResult<Vec<_>>>()?;
-    super::access::stamp(&mut *pool.acquire().await?, &mut operations).await?;
+    super::access::stamp(&mut *pool.acquire().await?, user, &mut operations).await?;
     Ok(PullResponse {
         operations,
         cursor,
