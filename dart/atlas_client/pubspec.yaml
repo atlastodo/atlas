@@ -3,7 +3,7 @@ description: >-
   The Atlas sync client in Dart, as @atlastodo/client-core is in TypeScript: the server API, the
   wire codec and field policy, the hybrid logical clock, account sign-in and keys, sharing, and
   the sync engine. Crypto runs in the client core (atlas_core).
-version: 0.2.0-rc.4
+version: 0.2.0-rc.5
 publish_to: none
 repository: https://github.com/atlastodo/atlas
 
