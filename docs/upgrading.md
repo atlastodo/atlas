@@ -7,8 +7,10 @@ the new image.
 ## To 0.2
 
 **On the server, nothing to do.** Pull the new image (or update the flake input) and restart. The
-two new migrations (contributions and claimed owners) run at start-up and change no existing
-rows. The sync protocol stays at version 7 with the same floor, so every 0.1 client keeps
+three new migrations (contributions, claimed owners and contribution scopes) run at start-up and
+change no existing rows of a 0.1 server: the third fills in a column of the contributions table
+the first creates, so it rewrites rows only on a server that already ran a 0.2 release
+candidate. The sync protocol stays at version 7 with the same floor, so every 0.1 client keeps
 syncing.
 
 What changes for people using it:
