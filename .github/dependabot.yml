@@ -37,6 +37,10 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+    # jni 0.22 changes its API (the Android bridge): held back until after 0.2.0.
+    ignore:
+      - dependency-name: jni
+        update-types: [version-update:semver-major]
 
   # rust-toolchain.toml: the one Rust that devenv, CI, the image and the flake build with. The group
   # gives the branch the `-minor-patch-` name deps-automerge.yml merges on green CI.
