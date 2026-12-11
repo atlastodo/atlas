@@ -344,6 +344,16 @@ it, or use an app's own image (`ghcr.io/atlastodo/atlas-todo`, which adds the At
 its own origin. If you serve modified app code, its About screen should link to that code, since
 the AGPL asks you to offer your users its source.
 
+Caching and compression: every file of the web build carries the same ETag, a hash of the whole
+build that the server takes when it first serves it, with `Cache-Control: no-cache`. A browser
+asks again on every load and gets `304 Not Modified` until the build changes; a new release (a
+new `STATIC_DIR`, or the server restarted over changed files) changes every ETag at once, so no
+browser keeps a file of an older release. Nothing is cached as `immutable`, since an app's file
+names need not change between releases. Where a file has a precompressed copy beside it
+(`main.dart.js.br`, `main.dart.js.gz`), a browser that accepts that encoding gets the copy;
+nothing is compressed on the fly. A missing file under `/assets/` is a 404, not the app's
+`index.html`.
+
 ## Reverse proxy
 
 Run the server behind a TLS reverse proxy and keep PostgreSQL private. Compose only publishes the

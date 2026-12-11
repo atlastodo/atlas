@@ -256,45 +256,64 @@ async fn static_fallback_handler(
 
     if let Some(ref static_dir) = state.config.static_dir {
         if static_dir.is_dir() {
-            // A missing hashed asset is a stale URL: 404, not the SPA, which would be cached as immutable.
-            let hashed_asset = path.starts_with("/_expo/") || path.starts_with("/assets/");
-            let serve_dir = tower_http::services::ServeDir::new(static_dir);
-            let res = if hashed_asset {
-                tower::ServiceExt::oneshot(serve_dir, req)
-                    .await
-                    .map(|r| r.map(axum::body::Body::new))
+            // The web build's files share one ETag, a hash of the whole build: a revisit is a 304,
+            // and a new release changes every tag at once (docs/self-hosting.md).
+            let etag = static_build_etag(static_dir).await;
+            let not_modified = matches!(
+                *req.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) && req
+                .headers()
+                .get(axum::http::header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+            // Store paths (Nix) carry a fixed 1970 mtime, so ServeDir's own date and mtime+size
+            // checks could answer 304 for an older release's file: only the build hash decides.
+            let headers = req.headers_mut();
+            for name in [
+                axum::http::header::IF_MODIFIED_SINCE,
+                axum::http::header::IF_UNMODIFIED_SINCE,
+                axum::http::header::IF_NONE_MATCH,
+                axum::http::header::IF_MATCH,
+            ] {
+                headers.remove(name);
+            }
+            let mut response = if not_modified {
+                axum::http::StatusCode::NOT_MODIFIED.into_response()
             } else {
-                // Store paths (Nix) carry a fixed 1970 mtime and index.html keeps its length
-                // across releases, so both a date check and ServeDir's mtime+size ETag would
-                // answer 304 with a previous release's index.html. Always send the current bytes.
-                let headers = req.headers_mut();
-                for name in [
-                    axum::http::header::IF_MODIFIED_SINCE,
-                    axum::http::header::IF_UNMODIFIED_SINCE,
-                    axum::http::header::IF_NONE_MATCH,
-                    axum::http::header::IF_MATCH,
-                ] {
-                    headers.remove(name);
+                // A missing asset is a stale URL: 404, not the SPA.
+                let asset = path.starts_with("/assets/");
+                let serve_dir = tower_http::services::ServeDir::new(static_dir)
+                    .precompressed_br()
+                    .precompressed_gzip();
+                let res = if asset {
+                    tower::ServiceExt::oneshot(serve_dir, req)
+                        .await
+                        .map(|r| r.map(axum::body::Body::new))
+                } else {
+                    let index_file = static_dir.join("index.html");
+                    let with_spa = serve_dir.fallback(
+                        tower_http::services::ServeFile::new(index_file)
+                            .precompressed_br()
+                            .precompressed_gzip(),
+                    );
+                    tower::ServiceExt::oneshot(with_spa, req)
+                        .await
+                        .map(|r| r.map(axum::body::Body::new))
+                };
+                match res {
+                    Ok(resp) => resp,
+                    Err(_) => (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal server error",
+                    )
+                        .into_response(),
                 }
-                let index_file = static_dir.join("index.html");
-                let with_spa = serve_dir.fallback(tower_http::services::ServeFile::new(index_file));
-                tower::ServiceExt::oneshot(with_spa, req)
-                    .await
-                    .map(|r| r.map(axum::body::Body::new))
             };
 
-            let mut response = match res {
-                Ok(resp) => resp,
-                Err(_) => (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error",
-                )
-                    .into_response(),
-            };
-
-            let immutable = hashed_asset && response.status().is_success();
+            let found = response.status().is_success()
+                || response.status() == axum::http::StatusCode::NOT_MODIFIED;
             let headers = response.headers_mut();
-
             // Scripts get no 'unsafe-inline'; styles keep it for react-native-web's runtime
             // injection. 'wasm-unsafe-eval' lets the bundle compile the client core's WebAssembly
             // and allows no JavaScript eval.
@@ -318,25 +337,84 @@ async fn static_fallback_handler(
                 HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
             );
 
-            if immutable {
+            headers.remove(axum::http::header::LAST_MODIFIED);
+            headers.remove(axum::http::header::ETAG);
+            if found {
                 headers.insert(
-                    axum::http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-            } else {
-                headers.remove(axum::http::header::LAST_MODIFIED);
-                headers.remove(axum::http::header::ETAG);
-                headers.insert(
-                    axum::http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-cache, must-revalidate"),
+                    axum::http::header::ETAG,
+                    HeaderValue::from_str(&etag).expect("a hex ETag"),
                 );
             }
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, must-revalidate"),
+            );
 
             return response;
         }
     }
 
     (axum::http::StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+/// The ETag every file of [dir] carries: a hash of the whole build (each file's path and bytes),
+/// taken once per directory when it is first served.
+async fn static_build_etag(dir: &std::path::Path) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static TAGS: OnceLock<Mutex<HashMap<std::path::PathBuf, String>>> = OnceLock::new();
+    let tags = TAGS.get_or_init(Default::default);
+    if let Some(t) = tags.lock().expect("tags").get(dir) {
+        return t.clone();
+    }
+    let owned = dir.to_path_buf();
+    let tag = tokio::task::spawn_blocking(move || {
+        use sha2::Digest;
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&owned, &mut files);
+        files.sort();
+        let mut h = sha2::Sha256::new();
+        for f in files {
+            h.update(
+                f.strip_prefix(&owned)
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
+            h.update([0]);
+            if let Ok(bytes) = std::fs::read(&f) {
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+        }
+        let d = h.finalize();
+        format!(
+            "\"{}\"",
+            d.iter()
+                .take(16)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    })
+    .await
+    .unwrap_or_else(|_| "\"0\"".into());
+    tags.lock()
+        .expect("tags")
+        .insert(dir.to_path_buf(), tag.clone());
+    tag
 }
 
 /// Cross-origin policy for the web client, which may be served from another origin than the API.
@@ -732,22 +810,38 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert!(!res.headers().contains_key(header::LAST_MODIFIED));
 
-        // 1c. Nor does an ETag revalidation: the mtime+size ETag is the same for every release.
-        let res = static_app
-            .clone()
-            .oneshot(
+        // 1c. The ETag is the build's hash: asking with it is a 304, with an older one the file.
+        let etag = |res: &axum::response::Response| {
+            res.headers()
+                .get(header::ETAG)
+                .expect("an ETag")
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let ask = |uri: &'static str, tag: String| {
+            static_app.clone().oneshot(
                 Request::builder()
-                    .uri("/")
-                    .header(header::IF_NONE_MATCH, "*")
+                    .uri(uri)
+                    .header(header::IF_NONE_MATCH, tag)
                     .body(Body::empty())
                     .unwrap(),
             )
+        };
+        let first = static_app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
+        let tag = etag(&first);
+        let res = ask("/", tag.clone()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(etag(&res), tag);
+        let res = ask("/", "\"older-release\"".into()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert!(!res.headers().contains_key(header::ETAG));
 
-        // 2. Static asset under /assets/ serves with immutable cache
+        // 2. An asset under /assets/ carries the same ETag and is never cached as immutable:
+        // its name need not change between releases.
         let res = static_app
             .clone()
             .oneshot(
@@ -761,10 +855,28 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
             res.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "no-cache, must-revalidate"
         );
+        assert_eq!(etag(&res), tag);
         let body = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"body { color: blue; }");
+
+        // 2b. A precompressed copy goes to a browser that takes its encoding.
+        std::fs::write(temp_dir.join("assets/style.css.br"), b"brotli bytes").unwrap();
+        let res = static_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/style.css")
+                    .header(header::ACCEPT_ENCODING, "gzip, br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"brotli bytes");
 
         // 3. Client route falls back to index.html with no-cache
         let res = static_app
