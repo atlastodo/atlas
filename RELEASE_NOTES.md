@@ -1,10 +1,10 @@
-## v0.2.0-rc.6
+## v0.2.0-rc.7
 
 ### Fixes
-- Keep a contribution record in the scope it was made in
+- A web app's files revalidate by build, and go out precompressed
 
 ### Documentation
-- Core as a generic backend, without 0.1's client code
+- Upgrading to 0.2 runs three migrations
 
 ### Maintenance
-- 1 dependency update, 1 maintenance commit (CI, build, tests) ([full list](https://github.com/atlastodo/atlas/compare/v0.2.0-rc.5...v0.2.0-rc.6))
+- 2 maintenance commits (CI, build, tests) ([full list](https://github.com/atlastodo/atlas/compare/v0.2.0-rc.6...v0.2.0-rc.7))
