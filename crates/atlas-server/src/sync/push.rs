@@ -662,8 +662,8 @@ fn check_batch(
 /// Whose contributions a batch touches (decision 0008): the recorded authors of its `contribute`
 /// entities, which of the rest someone else already holds, and which the batch makes its caller's.
 struct Contributions {
-    /// Recorded authors by (entity, scope key).
-    authors: HashMap<(Uuid, Uuid), Uuid>,
+    /// Recorded authors by (entity, scope key); `None` when the original author was purged.
+    authors: HashMap<(Uuid, Uuid), Option<Uuid>>,
     /// (entity, project) pairs another account holds.
     held_by_others: std::collections::HashSet<(Uuid, Uuid)>,
     /// (entity, scope) records the batch makes its caller's.
@@ -714,7 +714,7 @@ impl Contributions {
             return Ok(());
         }
         let someone_elses = match self.authors.get(&(op.entity_id, pid)) {
-            Some(author) => *author != caller,
+            Some(author) => *author != Some(caller),
             None => self.held_by_others.contains(&(op.entity_id, pid)),
         };
         if someone_elses && members.is_shared() {
@@ -793,17 +793,17 @@ async fn authorize(
         }
 
         // An entity moving out of a shared project: the old project's members get the move too,
-        // and those who cannot see the new scope lose the entity, which takes an editor.
+        // and those who cannot see the new scope lose the entity, which takes an editor. Every op
+        // of the moving entity carries the old shared scope in `allowed` so co-members of both
+        // projects receive every re-encrypted field, not only the winning op.
         if op.entity == WireKind::TodoSealed {
             if let Some((winner, move_op, old)) = scopes.move_of(ops, op.entity_id)? {
-                if winner == i {
-                    moved.push(op.entity_id);
-                    moves.push((op.entity_id, old, move_op.scope));
-                    if let Some(old) = old {
-                        let old_members = project_members(tx, &mut members_cache, old).await?;
-                        if old_members.is_shared() {
-                            old_members.require_role(caller, Role::Editor)?;
-                            allowed.push(old);
+                if let Some(old_pid) = old {
+                    let old_members = project_members(tx, &mut members_cache, old_pid).await?;
+                    if old_members.is_shared() {
+                        old_members.require_role(caller, Role::Editor)?;
+                        allowed.push(old_pid);
+                        if winner == i {
                             let left_behind: Vec<Uuid> = old_members
                                 .active_ids()
                                 .into_iter()
@@ -819,6 +819,10 @@ async fn authorize(
                             }
                         }
                     }
+                }
+                if winner == i {
+                    moved.push(op.entity_id);
+                    moves.push((op.entity_id, old, move_op.scope));
                 }
             }
         }

@@ -364,6 +364,17 @@ async fn owner_can_change_role_and_remove() {
     )
     .await;
 
+    // A pending invitee cannot be promoted to owner until they accept.
+    let (status, _) = send(
+        &router,
+        "PATCH",
+        &format!("/projects/{pid}/members/{}", bob.id),
+        Some(&alice.token),
+        json!({ "role": "owner" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Promote Bob to editor.
     let (status, view) = send(
         &router,
@@ -952,8 +963,8 @@ async fn concurrent_demotion_and_removal_keep_an_owner() {
         "one goes through: {statuses:?}"
     );
     assert!(
-        statuses.contains(&StatusCode::BAD_REQUEST),
-        "the other is refused: {statuses:?}"
+        statuses.contains(&StatusCode::FORBIDDEN),
+        "the demoted/removed caller is refused: {statuses:?}"
     );
     let owners: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM project_members

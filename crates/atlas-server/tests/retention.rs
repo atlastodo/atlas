@@ -5,10 +5,18 @@
 //! entity ops (ownership bootstrap reads the earliest `project` op) and always remove stale
 //! tombstones together with the tombstoned entity's field rows.
 
-use atlas_server::{config::Config, db, retention, state::AppState};
+use atlas_server::{app, config::Config, db, retention, state::AppState};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use tower::ServiceExt;
 use uuid::Uuid;
+
+mod common;
+use common::wire::{self, SEALED};
 
 fn test_database_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -519,4 +527,125 @@ async fn token_purge_removes_long_dead_rows_keeps_everything_alive_or_inside_the
     // And the disabled setting is a no-op, like the op purge's.
     assert_eq!(retention::purge_tokens_once(&pool, 0).await.unwrap(), 0);
     assert_eq!(retention::purge_tokens_once(&pool, -1).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn full_op_purge_returns_purged_seq_as_push_from() {
+    let pool = pool().await;
+    let config = Config {
+        database_url: test_database_url(),
+        jwt_secret: b"integration-test-secret-32-bytes-x".to_vec(),
+        access_ttl_seconds: 900,
+        refresh_ttl_seconds: 3600,
+        port: 8080,
+        admin_emails: Vec::new(),
+        signup_enabled: true,
+        activity_retention_days: 0,
+        bug_reports_enabled: true,
+        op_retention_days: 7,
+        max_push_bytes: 2 * 1024 * 1024,
+        refresh_token_retention_days: 0,
+        attachments_enabled: false,
+        blob_backend: atlas_server::config::BlobBackend::Fs,
+        blob_dir: None,
+        max_blob_bytes: 25 * 1024 * 1024,
+        blob_quota_bytes: 1024 * 1024 * 1024,
+        blob_gc_grace_days: 7,
+        max_blob_transfers: 16,
+        apps: vec!["todo".into()],
+        passkeys: None,
+        android_asset_links: None,
+        static_dir: None,
+    };
+    let router = app(AppState::new(pool.clone(), config));
+    let wrapped = json!({ "iv": "A".repeat(16), "ct": "A".repeat(64) });
+    let signup_req = Request::builder()
+        .method("POST")
+        .uri("/auth/signup")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "email": format!("ret-push-{}@example.com", Uuid::now_v7()),
+                "password": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                "salt": "00".repeat(16),
+                "public_key": "11".repeat(32),
+                "recovery_public_key": "22".repeat(32),
+                "encrypted_dek": wrapped,
+                "encrypted_private_key": wrapped,
+                "recovery_encrypted_dek": wrapped,
+                "recovery_encrypted_private_key": wrapped,
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let res = router.clone().oneshot(signup_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let signup: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let token = signup["access_token"].as_str().unwrap().to_string();
+    let user: Uuid = signup["user"]["id"].as_str().unwrap().parse().unwrap();
+
+    let push = |body: Value| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/sync/push")
+                .header("content-type", "application/json")
+                .header("x-atlas-sync-protocol", "7")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, v)
+        }
+    };
+
+    let (status, first) = push(json!({
+        "operations": [wire::set(
+            SEALED,
+            Uuid::now_v7(),
+            None,
+            "title",
+            json!("old"),
+            (1000, 0, Uuid::now_v7()),
+        )]
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let purged_seq = first["cursor"].as_i64().unwrap();
+
+    // Backdate every op of this user and purge them all so `operations` is empty.
+    sqlx::query("UPDATE operations SET created_at = now() - interval '30 days' WHERE user_id = $1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    loop {
+        let batch = retention::purge_once(&pool, 7).await.unwrap();
+        if batch.operations == 0 && batch.tombstones == 0 {
+            break;
+        }
+    }
+    assert_eq!(op_count(&pool, user).await, 0);
+
+    // Pushing after a full purge must still report `from == purged_seq`, not 0.
+    let (status, second) = push(json!({
+        "operations": [wire::set(
+            SEALED,
+            Uuid::now_v7(),
+            None,
+            "title",
+            json!("new"),
+            (2000, 0, Uuid::now_v7()),
+        )]
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["from"].as_i64(), Some(purged_seq));
+    assert!(second["cursor"].as_i64().unwrap() > purged_seq);
 }

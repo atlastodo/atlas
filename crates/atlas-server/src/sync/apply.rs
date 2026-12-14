@@ -412,7 +412,10 @@ pub(super) async fn partition_heads(
     users: &[Uuid],
 ) -> AppResult<HashMap<Uuid, i64>> {
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT u.id, COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = u.id), 0)
+        "SELECT u.id, GREATEST(
+             COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = u.id), 0),
+             COALESCE((SELECT purged_seq FROM sync_purge_watermarks WHERE user_id = u.id), 0)
+         )
            FROM UNNEST($1::uuid[]) AS u(id)",
     )
     .bind(users)

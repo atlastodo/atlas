@@ -2317,3 +2317,174 @@ async fn a_moved_contribution_stays_one() {
         );
     }
 }
+
+/// Moving a `todo.sealed` entity between two shared projects must deliver every re-encrypted field
+/// in the push to a co-member of both projects, not only the single winning scope op.
+#[tokio::test]
+async fn moving_sealed_entity_between_shared_projects_delivers_all_fields_to_co_member() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let bob = new_user(&control).await;
+    let p1 = Uuid::now_v7().to_string();
+    let p2 = Uuid::now_v7().to_string();
+    let tid = Uuid::now_v7().to_string();
+
+    push(
+        &control,
+        &alice.token,
+        vec![
+            project_op(&p1, "name", json!("P1"), 100),
+            project_op(&p2, "name", json!("P2"), 100),
+        ],
+    )
+    .await;
+    invite_and_accept(&control, &alice, &bob, &p1, "editor").await;
+    invite_and_accept(&control, &alice, &bob, &p2, "editor").await;
+
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![
+                item(&tid, &p1, "project_id", json!(p1), 200),
+                item(&tid, &p1, "title", json!("orig title"), 200),
+                item(&tid, &p1, "notes", json!("orig notes"), 200),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Move from p1 to p2 with every field re-encrypted under p2.
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![
+                item(&tid, &p2, "project_id", json!(p2), 300),
+                item(&tid, &p2, "title", json!("moved title"), 301),
+                item(&tid, &p2, "notes", json!("moved notes"), 302),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    let bob_ops = partition_ops(&control, &bob).await;
+    assert_eq!(visible_value(&bob_ops, &tid, "project_id"), Some(json!(p2)));
+    assert_eq!(
+        visible_value(&bob_ops, &tid, "title"),
+        Some(json!("moved title"))
+    );
+    assert_eq!(
+        visible_value(&bob_ops, &tid, "notes"),
+        Some(json!("moved notes"))
+    );
+}
+
+/// Accept backfill must skip any `todo.sealed` entity the joiner already holds personally
+/// (`scope IS NULL`, such as the fixed `keyTrustId` record) or in another project.
+#[tokio::test]
+async fn accept_backfill_does_not_overwrite_joiners_personal_entity() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let bob = new_user(&control).await;
+    let pid = Uuid::now_v7().to_string();
+    let trust = "00000000-0000-4000-8000-00000000e2ee";
+
+    // Bob already holds his own personal key-trust entity; Alice plants an entity with the same
+    // id in her shared project with a newer timestamp.
+    assert_eq!(
+        push(
+            &control,
+            &bob.token,
+            vec![personal(trust, "trust", json!("bob-trust"), 200)],
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![
+                project_op(&pid, "name", json!("P"), 100),
+                item(trust, &pid, "trust", json!("forged-trust"), 500),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    invite_and_accept(&control, &alice, &bob, &pid, "editor").await;
+    let bob_ops = partition_ops(&control, &bob).await;
+    assert_eq!(
+        visible_value(&bob_ops, trust, "trust"),
+        Some(json!("bob-trust"))
+    );
+}
+
+/// A commenter cannot hijack an unmigrated protocol-6 `task` in a shared project by pushing a
+/// `todo.sealed` `contribute` op with its entity id.
+#[tokio::test]
+async fn commenter_cannot_hijack_unmigrated_legacy_task_with_contribute() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let carol = new_user(&control).await;
+    let pid = Uuid::now_v7();
+    let tid = Uuid::now_v7();
+    let alice_id: Uuid = alice.id.parse().unwrap();
+
+    // Seed an unmigrated protocol-6 project and task directly into Alice's partition.
+    common::legacy::record_creator(&state.pool, pid, alice_id).await;
+    common::legacy::seed_legacy(
+        &state.pool,
+        alice_id,
+        "project",
+        pid,
+        "name",
+        json!("P"),
+        100,
+    )
+    .await;
+    common::legacy::seed_legacy(
+        &state.pool,
+        alice_id,
+        "task",
+        tid,
+        "project_id",
+        json!(pid.to_string()),
+        150,
+    )
+    .await;
+    common::legacy::seed_legacy(
+        &state.pool,
+        alice_id,
+        "task",
+        tid,
+        "title",
+        json!("legacy task"),
+        150,
+    )
+    .await;
+
+    invite_and_accept(&control, &alice, &carol, &pid.to_string(), "commenter").await;
+    assert_eq!(
+        push(
+            &control,
+            &carol.token,
+            vec![contribution(
+                &tid.to_string(),
+                &pid.to_string(),
+                "title",
+                json!("hijacked"),
+                300,
+            )],
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}

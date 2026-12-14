@@ -87,6 +87,38 @@ fn validate_key_id(key_id: &str) -> AppResult<()> {
     }
 }
 
+/// Cap on a serialized wrapped or sealed project key (an X-Wing sealed envelope is ~2.4 KiB).
+const MAX_ENCRYPTED_PEK_BYTES: usize = 8192;
+
+fn is_iv_ct_object(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("iv").is_some_and(Value::is_string) && o.get("ct").is_some_and(Value::is_string)
+    })
+}
+
+/// Check that `encrypted_pek` has a recognized wrapped/sealed envelope shape (JSON object or
+/// non-empty JSON string) and stays within [`MAX_ENCRYPTED_PEK_BYTES`].
+fn validate_encrypted_pek(value: &Value) -> AppResult<()> {
+    let valid_shape = match value {
+        Value::Object(o) => {
+            is_iv_ct_object(value)
+                || (o.get("ephemeralPublicKey").is_some_and(Value::is_string)
+                    && o.get("encryptedKey").is_some_and(is_iv_ct_object))
+                || (o.get("kem").is_some_and(Value::is_string)
+                    && o.get("encapsulated").is_some_and(Value::is_string)
+                    && o.get("encryptedKey").is_some_and(is_iv_ct_object))
+        }
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    };
+    if !valid_shape || value.to_string().len() > MAX_ENCRYPTED_PEK_BYTES {
+        return Err(AppError::BadRequest(
+            "encrypted_pek must be a valid key envelope of at most 8 KiB".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// An Ed25519 signature (64 bytes) or a hybrid Ed25519 + ML-DSA-65 one, in lowercase hex. Only the
 /// shape is checked; recipients verify it.
 fn validate_signature(signature: Option<&str>) -> AppResult<&str> {
@@ -100,8 +132,9 @@ fn validate_signature(signature: Option<&str>) -> AppResult<&str> {
 
 /// `PUT /projects/:id/keys`: store the caller's own `wrapped` copy of a PEK.
 ///
-/// Allowed for anyone with a membership row and for the creator of a not-yet-shared project
-/// (read from the operation log, see [`members::is_project_creator`]). Anyone else gets 404.
+/// Allowed for active members (with the first key of a shared project restricted to active owners)
+/// and for the creator of a not-yet-shared project (read from the operation log, see
+/// [`members::is_project_creator`]). Pending invitees get 403; anyone else gets 404.
 async fn put_project_key(
     State(state): State<AppState>,
     user: AuthUser,
@@ -110,40 +143,52 @@ async fn put_project_key(
 ) -> AppResult<StatusCode> {
     user.require_app(crate::auth::root_key::TODO_APP)?;
     validate_key_id(&req.key_id)?;
-    let pool = &state.pool;
-    let allowed = members::membership(pool, project_id, user.user_id)
-        .await?
-        .is_some()
-        || (!members::is_shared(pool, project_id).await?
-            && members::is_project_creator(pool, project_id, user.user_id).await?);
-    if !allowed {
-        return Err(AppError::NotFound);
-    }
-    // A shared project takes a new key only as its first, or one an active owner mints for a
-    // pending rotation (`complete_rotation`); otherwise a second would split the members. Storing
-    // a copy of an existing key is fine.
-    if members::is_shared(pool, project_id).await? {
-        let (has_keys, known, rotating): (bool, bool, bool) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM project_keys WHERE project_id = $1),
-                    EXISTS (SELECT 1 FROM project_keys
-                             WHERE project_id = $1
-                               AND (key_id = $2 OR (user_id = $3 AND key_id = ''))),
-                    EXISTS (SELECT 1 FROM project_key_state s
-                              JOIN project_members m
-                                ON m.project_id = s.project_id AND m.user_id = $3
-                               AND m.role = 'owner' AND m.state = 'active'
-                             WHERE s.project_id = $1
-                               AND s.rotation_requested > s.rotation_done)",
-        )
-        .bind(project_id)
-        .bind(&req.key_id)
-        .bind(user.user_id)
-        .fetch_one(pool)
-        .await?;
-        if has_keys && !known && !rotating {
-            return Err(AppError::Conflict(
-                "this shared project already has a key".into(),
+    validate_encrypted_pek(&req.encrypted_pek)?;
+    let mut tx = state.pool.begin().await?;
+    match members::lock_member(&mut tx, project_id, user.user_id).await? {
+        Some((role, MemberState::Active)) => {
+            // A shared project takes a new key only as its first (from an active owner), or one
+            // an active owner mints for a pending rotation (`complete_rotation`); otherwise a
+            // second would split the members. Storing a copy of an existing key is fine.
+            let (has_keys, known, rotating): (bool, bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM project_keys WHERE project_id = $1),
+                        EXISTS (SELECT 1 FROM project_keys
+                                 WHERE project_id = $1
+                                   AND (key_id = $2 OR (user_id = $3 AND key_id = ''))),
+                        EXISTS (SELECT 1 FROM project_key_state s
+                                  JOIN project_members m
+                                    ON m.project_id = s.project_id AND m.user_id = $3
+                                   AND m.role = 'owner' AND m.state = 'active'
+                                 WHERE s.project_id = $1
+                                   AND s.rotation_requested > s.rotation_done)",
+            )
+            .bind(project_id)
+            .bind(&req.key_id)
+            .bind(user.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_keys && role != Role::Owner {
+                return Err(AppError::Forbidden(
+                    "only an active owner can store a shared project's first key".into(),
+                ));
+            }
+            if has_keys && !known && !rotating {
+                return Err(AppError::Conflict(
+                    "this shared project already has a key".into(),
+                ));
+            }
+        }
+        Some((_, MemberState::Pending)) => {
+            return Err(AppError::Forbidden(
+                "accept the invite before storing a project key".into(),
             ));
+        }
+        None => {
+            if members::is_shared(&mut *tx, project_id).await?
+                || !members::is_project_creator(&mut *tx, project_id, user.user_id).await?
+            {
+                return Err(AppError::NotFound);
+            }
         }
     }
     // The caller's own copy supersedes an owner's delivery of the same key and needs no signature.
@@ -158,8 +203,9 @@ async fn put_project_key(
     .bind(user.user_id)
     .bind(&req.key_id)
     .bind(&req.encrypted_pek)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -178,9 +224,15 @@ async fn put_member_project_key(
 ) -> AppResult<StatusCode> {
     user.require_app(crate::auth::root_key::TODO_APP)?;
     validate_key_id(&req.key_id)?;
+    validate_encrypted_pek(&req.encrypted_pek)?;
     let signature = validate_signature(req.signature.as_deref())?;
-    let pool = &state.pool;
-    match members::membership(pool, project_id, user.user_id).await? {
+    let mut tx = state.pool.begin().await?;
+    let locked = members::lock_members(&mut tx, project_id, &[user.user_id, member_id]).await?;
+    let caller = locked
+        .iter()
+        .find(|(id, _, _)| *id == user.user_id)
+        .map(|(_, role, st)| (*role, *st));
+    match caller {
         None => return Err(AppError::NotFound),
         Some((Role::Owner, MemberState::Active)) => {}
         Some(_) => {
@@ -194,10 +246,7 @@ async fn put_member_project_key(
             "store your own key with PUT /projects/:id/keys".into(),
         ));
     }
-    if members::membership(pool, project_id, member_id)
-        .await?
-        .is_none()
-    {
+    if !locked.iter().any(|(id, _, _)| *id == member_id) {
         return Err(AppError::NotFound);
     }
     sqlx::query(
@@ -215,8 +264,9 @@ async fn put_member_project_key(
     .bind(&req.encrypted_pek)
     .bind(signature)
     .bind(user.user_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -324,6 +374,7 @@ async fn list_missing_keys(
              ON pm.project_id = me.project_id AND pm.user_id <> me.user_id
            JOIN users u ON u.id = pm.user_id
           WHERE me.user_id = $1 AND me.role = 'owner' AND me.state = 'active'
+            AND (w.rank = 0 OR pm.state = 'active')
             AND NOT EXISTS (
                 SELECT 1 FROM project_keys pk
                  WHERE pk.project_id = pm.project_id AND pk.user_id = pm.user_id
@@ -382,8 +433,10 @@ async fn complete_rotation(
 ) -> AppResult<StatusCode> {
     user.require_app(crate::auth::root_key::TODO_APP)?;
     validate_key_id(&req.key_id)?;
-    let pool = &state.pool;
-    match members::membership(pool, project_id, user.user_id).await? {
+    let mut tx = state.pool.begin().await?;
+    // Lock the caller's membership before `project_key_state` (matching `remove_member`'s lock
+    // order) so concurrent demotion or removal serializes cleanly.
+    match members::lock_member(&mut tx, project_id, user.user_id).await? {
         None => return Err(AppError::NotFound),
         Some((Role::Owner, MemberState::Active)) => {}
         Some(_) => {
@@ -392,7 +445,6 @@ async fn complete_rotation(
             ))
         }
     }
-    let mut tx = pool.begin().await?;
     let counters: Option<(i64, i64)> = sqlx::query_as(
         "SELECT rotation_requested, rotation_done FROM project_key_state
           WHERE project_id = $1 FOR UPDATE",
@@ -404,11 +456,15 @@ async fn complete_rotation(
         Some((requested, done)) if req.request > done && req.request <= requested => {}
         _ => return Err(AppError::RotationNotPending),
     }
-    let (held, retired): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM project_keys
-                         WHERE project_id = $1 AND user_id = $2 AND key_id = $3 AND kind = 'wrapped'),
-                EXISTS (SELECT 1 FROM project_retired_keys WHERE project_id = $1 AND key_id = $3)",
-    )
+    let (held, retired, is_canonical): (bool, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM project_keys
+                             WHERE project_id = $1 AND user_id = $2 AND key_id = $3 AND kind = 'wrapped'),
+                    EXISTS (SELECT 1 FROM project_retired_keys WHERE project_id = $1 AND key_id = $3),
+                    EXISTS (SELECT 1 FROM ({CANONICAL_KEYS}) c
+                             WHERE c.project_id = $1 AND c.key_id = $3)"
+        ),
+    ))
     .bind(project_id)
     .bind(user.user_id)
     .bind(&req.key_id)
@@ -422,6 +478,11 @@ async fn complete_rotation(
     if retired {
         return Err(AppError::BadRequest(
             "a retired key cannot become canonical again".into(),
+        ));
+    }
+    if is_canonical {
+        return Err(AppError::BadRequest(
+            "rotation must install a new key, not the current canonical key".into(),
         ));
     }
     sqlx::query(

@@ -387,6 +387,10 @@ async fn delivery_never_touches_the_members_wrapped_row() {
     accept(&router, &bob, &pid).await;
 
     assert_eq!(
+        put_own(&router, &alice, &pid, &key_id(1), wrapped_pek("alice")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
         put_own(&router, &bob, &pid, &key_id(1), wrapped_pek("mine")).await,
         StatusCode::NO_CONTENT
     );
@@ -478,7 +482,12 @@ async fn own_key_requires_a_relationship_with_the_project() {
     );
 
     invite(&router, &alice, &bob, &pid, "commenter").await;
-    // A pending invitee may store their own copy (after unsealing the delivery).
+    // A pending invitee cannot store their own copy until they accept the invite.
+    assert_eq!(
+        put_own(&router, &bob, &pid, &key_id(1), wrapped_pek("bob")).await,
+        StatusCode::FORBIDDEN
+    );
+    accept(&router, &bob, &pid).await;
     assert_eq!(
         put_own(&router, &bob, &pid, &key_id(1), wrapped_pek("bob")).await,
         StatusCode::NO_CONTENT
@@ -500,8 +509,20 @@ async fn a_shared_project_without_keys_takes_only_a_first_key() {
     let bob = new_user(&router).await;
     let pid = push_project(&router, &alice).await;
     invite(&router, &alice, &bob, &pid, "editor").await;
+    let carol = new_user(&router).await;
+    invite(&router, &alice, &carol, &pid, "editor").await;
     accept(&router, &bob, &pid).await;
 
+    // Neither a pending invitee nor a non-owner active member may store the project's first key:
+    // doing so would wedge canonical-key setup before the owner stores theirs.
+    assert_eq!(
+        put_own(&router, &carol, &pid, &key_id(8), wrapped_pek("c")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_own(&router, &bob, &pid, &key_id(9), wrapped_pek("b")).await,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         put_own(&router, &alice, &pid, &key_id(1), wrapped_pek("a")).await,
         StatusCode::NO_CONTENT
@@ -554,6 +575,51 @@ async fn key_id_must_be_a_32_hex_fingerprint() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "key_id is required");
+
+    // Malformed or oversized `encrypted_pek` envelopes are refused on both own and delivery routes,
+    // while standard wrapped, X-Wing sealed and string envelopes are accepted.
+    let bob = new_user(&router).await;
+    invite(&router, &alice, &bob, &pid, "editor").await;
+    for bad_pek in [
+        Value::Null,
+        json!(123),
+        json!({}),
+        json!(""),
+        json!("   "),
+        json!({ "iv": "B".repeat(16), "ct": "x".repeat(9000) }),
+    ] {
+        assert_eq!(
+            put_own(&router, &alice, &pid, &key_id(1), bad_pek.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "own: {bad_pek}"
+        );
+        assert_eq!(
+            put_member(&router, &alice, &pid, &bob.id, &key_id(1), bad_pek.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "member: {bad_pek}"
+        );
+    }
+    let pq_sealed = json!({
+        "kem": "xwing",
+        "encapsulated": "ab".repeat(1120),
+        "encryptedKey": { "iv": "B".repeat(16), "ct": "C".repeat(64) },
+    });
+    assert_eq!(
+        put_member(&router, &alice, &pid, &bob.id, &key_id(1), pq_sealed).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_member(
+            &router,
+            &alice,
+            &pid,
+            &bob.id,
+            &key_id(1),
+            json!(wrapped_pek("as-string").to_string()),
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
 }
 
 #[tokio::test]
@@ -720,8 +786,12 @@ async fn a_delivery_needs_a_signature_and_names_its_signer() {
     assert_eq!(redelivered["signature"], "cd".repeat(64));
     assert_eq!(redelivered["signed_by"], bob.id);
 
-    // The member's own copy needs no signature: storing it clears the delivery's.
-    put_own(&router, &carol, &pid, &key_id(1), wrapped_pek("c")).await;
+    // The member's own copy needs no signature: storing it clears the delivery's once accepted.
+    accept(&router, &carol, &pid).await;
+    assert_eq!(
+        put_own(&router, &carol, &pid, &key_id(1), wrapped_pek("c")).await,
+        StatusCode::NO_CONTENT
+    );
     let own = row(&project_keys(&router, &carol).await);
     assert_eq!(own["kind"], "wrapped");
     assert_eq!(own["signature"], Value::Null);

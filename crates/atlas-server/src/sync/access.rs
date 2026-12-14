@@ -18,17 +18,18 @@ pub(super) fn scope_key(scope: Option<Uuid>, author: Uuid) -> Uuid {
     scope.unwrap_or(author)
 }
 
-/// The recorded author of each of `ids` that is a contribution, by entity and scope key.
+/// The recorded author of each of `ids` that is a contribution, by entity and scope key (`None`
+/// when the original author's account was purged).
 pub(super) async fn authors(
     conn: &mut PgConnection,
     ids: &[Uuid],
-) -> AppResult<HashMap<(Uuid, Uuid), Uuid>> {
+) -> AppResult<HashMap<(Uuid, Uuid), Option<Uuid>>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT entity_id, COALESCE(scope, author), author FROM contributions
-          WHERE entity_id = ANY($1)",
+          WHERE entity_id = ANY($1) AND COALESCE(scope, author) IS NOT NULL",
     )
     .bind(ids)
     .fetch_all(conn)
@@ -39,8 +40,10 @@ pub(super) async fn authors(
         .collect())
 }
 
-/// Which of `ids` some account other than `caller` already holds as a sealed entity, and in which
-/// project.
+/// Which of `ids` some account other than `caller` already holds in a project as a sealed entity
+/// or as an unmigrated protocol-6 `edit`-class entity (`task`, `section`, `attachment`, `project`).
+/// Legacy `comment`/`activity` rows are excluded so commenters can still migrate their own
+/// contributions.
 pub(super) async fn held_by_others(
     conn: &mut PgConnection,
     caller: Uuid,
@@ -52,7 +55,37 @@ pub(super) async fn held_by_others(
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT DISTINCT entity_id, scope FROM entity_scopes
           WHERE entity = 'todo.sealed' AND entity_id = ANY($1) AND user_id <> $2
-            AND scope IS NOT NULL",
+            AND scope IS NOT NULL
+         UNION
+         SELECT DISTINCT f.entity_id,
+                CASE WHEN (f.value #>> '{}') ~* '^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$'
+                     THEN (f.value #>> '{}')::uuid END AS scope
+           FROM entity_fields f
+          WHERE f.entity IN ('task', 'section')
+            AND f.field = 'project_id'
+            AND f.entity_id = ANY($1)
+            AND f.user_id <> $2
+            AND (f.value #>> '{}') ~* '^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$'
+         UNION
+         SELECT DISTINCT f.entity_id,
+                CASE WHEN (tp.value #>> '{}') ~* '^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$'
+                     THEN (tp.value #>> '{}')::uuid END AS scope
+           FROM entity_fields f
+           JOIN entity_fields tp
+             ON tp.user_id = f.user_id AND tp.entity = 'task' AND tp.field = 'project_id'
+            AND tp.entity_id = CASE WHEN (f.value #>> '{}') ~* '^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$'
+                                    THEN (f.value #>> '{}')::uuid END
+          WHERE f.entity = 'attachment'
+            AND f.field = 'task_id'
+            AND f.entity_id = ANY($1)
+            AND f.user_id <> $2
+            AND (tp.value #>> '{}') ~* '^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$'
+         UNION
+         SELECT DISTINCT f.entity_id, f.entity_id AS scope
+           FROM entity_fields f
+          WHERE f.entity = 'project'
+            AND f.entity_id = ANY($1)
+            AND f.user_id <> $2",
     )
     .bind(ids)
     .bind(caller)

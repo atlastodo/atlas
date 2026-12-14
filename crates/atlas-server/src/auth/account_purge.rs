@@ -112,12 +112,45 @@ async fn purge_batch(pool: &PgPool) -> AppResult<PurgedBatch> {
         )
         .await?;
     }
-    // Their files would otherwise stay on disk with nothing pointing the GC at them.
-    let blobs: Vec<String> =
-        sqlx::query_scalar("DELETE FROM blobs WHERE uploader_id = ANY($1) RETURNING sha256")
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
+    // Delete blobs uploaded by the purged accounts unless they are bound to a shared project
+    // that still has another active member outside this purge batch (their uploader_id becomes
+    // NULL when the user row is deleted, and collaborators keep access).
+    let blobs: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM blobs b
+          WHERE b.uploader_id = ANY($1)
+            AND NOT (
+                b.project_id IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM project_members pm
+                     WHERE pm.project_id = b.project_id
+                       AND pm.state = 'active'
+                       AND NOT (pm.user_id = ANY($1))
+                )
+            )
+        RETURNING b.sha256",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Personal and unshared-project contribution records go with the account; shared-project ones
+    // with remaining active members stay (with author nulled by the FK) so collaborators keep
+    // their access class.
+    sqlx::query(
+        "DELETE FROM contributions c
+          WHERE c.author = ANY($1)
+            AND (
+                c.scope IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM project_members pm
+                     WHERE pm.project_id = c.scope
+                       AND pm.state = 'active'
+                       AND NOT (pm.user_id = ANY($1))
+                )
+            )",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
     // The purged members' keys go with their accounts; the projects they held them for rotate.
     crate::projects::request_rotations(&mut *tx, None, &ids).await?;
     sqlx::query("DELETE FROM users WHERE id = ANY($1)")
@@ -134,7 +167,7 @@ async fn remove_blob_files(state: &AppState, blobs: &[String]) {
         return;
     }
     if let Some(store) = &state.blobs {
-        crate::attachments::remove_files(store, blobs).await;
+        crate::attachments::remove_files(&state.pool, store, blobs).await;
     }
 }
 

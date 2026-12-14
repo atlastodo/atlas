@@ -69,14 +69,15 @@ impl OpRow {
 }
 
 pub(super) async fn partition_head(conn: &mut PgConnection, user: Uuid) -> AppResult<i64> {
-    Ok(
-        sqlx::query_scalar(
-            "SELECT COALESCE(MAX(server_seq), 0) FROM operations WHERE user_id = $1",
-        )
-        .bind(user)
-        .fetch_one(conn)
-        .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT GREATEST(
+             COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = $1), 0),
+             COALESCE((SELECT purged_seq FROM sync_purge_watermarks WHERE user_id = $1), 0)
+         )",
     )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Fetch a user's ops after `since` (ordered, bounded), for `/sync/pull` and WS backfill.

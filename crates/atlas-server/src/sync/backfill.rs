@@ -206,8 +206,42 @@ pub(crate) async fn accept_backfill_ops(
         keys
     };
 
+    // Mirror `bind_to_recipients` in `push.rs`: skip any sealed entity the joiner already holds
+    // personally (`scope IS NULL`, e.g. `keyTrustId`) or in another project
+    // (`scope != project_id`), unless a move previously revoked it from them.
+    let sealed_ids: Vec<Uuid> = keys
+        .iter()
+        .filter(|(e, _)| e == "todo.sealed")
+        .map(|(_, id)| *id)
+        .collect();
+    let held_elsewhere: HashSet<Uuid> = if sealed_ids.is_empty() {
+        HashSet::new()
+    } else {
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.entity_id
+               FROM entity_scopes s
+              WHERE s.user_id = $1
+                AND s.entity = 'todo.sealed'
+                AND s.entity_id = ANY($2)
+                AND s.scope IS DISTINCT FROM $3
+                AND NOT EXISTS (
+                    SELECT 1 FROM revoked_entities v
+                     WHERE v.user_id = s.user_id AND v.entity_id = s.entity_id
+                )",
+        )
+        .bind(member)
+        .bind(&sealed_ids)
+        .bind(project_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter().collect()
+    };
+
     let mut out: Vec<WireOperation> = Vec::new();
     for key in &keys {
+        if key.0 == "todo.sealed" && held_elsewhere.contains(&key.1) {
+            continue;
+        }
         if let Some(key_ops) = ops.remove(key) {
             out.extend(key_ops);
         }
