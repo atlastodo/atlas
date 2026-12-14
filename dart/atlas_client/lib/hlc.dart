@@ -89,7 +89,7 @@ Hlc successorHlc(Hlc ts) {
     }
     d[i] = '0';
   }
-  return Hlc(ts.wallMs, ts.counter + 1, _minUuid);
+  return ts.counter >= maxHlcCounter ? Hlc(ts.wallMs + 1, 0, _minUuid) : Hlc(ts.wallMs, ts.counter + 1, _minUuid);
 }
 
 /// One field's winning value and its stamp.

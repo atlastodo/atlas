@@ -125,14 +125,21 @@ Object? sealedOf(Object? encryptedPek) {
 }
 
 class SharingService {
-  SharingService({required this.api, required this.engine, required this.session});
+  SharingService({required this.api, required this.engine, required this.session, this.readOnly = false});
   final AtlasApi api;
   final SyncEngine engine;
   final AccountSession session;
 
+  /// When true (e.g. a read-only API token), trust writes and key backfills are skipped.
+  final bool readOnly;
+
   Keyring get keyring => engine.keyring;
   String get userId => session.userId;
   KeyTrust get trust => KeyTrust.of(engine.trustFields);
+
+  void _writeTrust(String field, Object? value) {
+    if (!readOnly) engine.writeTrust(field, value);
+  }
 
   PqIdentity? _pq;
   Future<PqIdentity> _pqIdentity() async => _pq ??= await derivePqIdentity(session.dek);
@@ -158,29 +165,35 @@ class SharingService {
     return pek;
   }
 
-  /// Pins [signer]'s identity on first sight; false when it changed since.
-  bool _observeIdentity(String signer, String? publicKey, String? signingKey) {
+  /// Checks [signer]'s identity against any existing pin; returns the resolved keys, `'changed'`
+  /// when they differ from the pin, or null when missing/malformed. Persists a new/upgraded pin
+  /// only when [persist] is true.
+  Object? _observeIdentity(String signer, String? publicKey, String? signingKey, {bool persist = true}) {
     final pk = publicKey?.toLowerCase(), sk = signingKey?.toLowerCase();
+    final validSk = sk != null && _hex64.hasMatch(sk) ? sk : null;
     final pinned = trust.identity(signer);
     if (pinned == null) {
-      if (pk == null || !_hex64.hasMatch(pk)) return false;
-      engine.writeTrust('identity:$signer', '$pk:${sk != null && _hex64.hasMatch(sk) ? sk : ''}');
-      return true;
+      if (pk == null || !_hex64.hasMatch(pk)) return null;
+      if (persist) _writeTrust('identity:$signer', '$pk:${validSk ?? ''}');
+      return (publicKey: pk, signingKey: validSk);
     }
-    if (pk != pinned.publicKey) return false;
-    if (pinned.signingKey != null) return sk == pinned.signingKey;
-    if (sk != null && _hex64.hasMatch(sk)) engine.writeTrust('identity:$signer', '$pk:$sk');
-    return true;
+    if (pk != pinned.publicKey) return 'changed';
+    if (pinned.signingKey != null) {
+      return sk == pinned.signingKey ? (publicKey: pinned.publicKey, signingKey: pinned.signingKey) : 'changed';
+    }
+    if (validSk != null && persist) _writeTrust('identity:$signer', '$pk:$validSk');
+    return (publicKey: pinned.publicKey, signingKey: validSk);
   }
 
-  /// The pinned post-quantum keys of [user]: 'changed' when they differ from the pin.
-  Object? _observePq(String user, String? kem, String? sig) {
+  /// Checks [user]'s post-quantum keys against any existing pin; returns `'changed'` when they
+  /// differ from the pin. Persists a new pin only when [persist] is true.
+  Object? _observePq(String user, String? kem, String? sig, {bool persist = true}) {
     final k = kem?.toLowerCase(), s = sig?.toLowerCase();
     final fp = isXwingPublicKey(k) && isMlDsa65PublicKey(s) ? pqFingerprint(k!, s!) : null;
     final pinned = trust.pqIdentity(user);
     if (pinned == null) {
       if (fp == null) return null;
-      engine.writeTrust('pq:$user', fp);
+      if (persist) _writeTrust('pq:$user', fp);
       return (kem: k!, sig: s!);
     }
     if (fp != pinned) return 'changed';
@@ -194,13 +207,14 @@ class SharingService {
     if (signer == null || signer == userId || row['key_id'] != keyId) return 'bad';
     final sealed = sealedOf(row['encrypted_pek']);
     if (sealed == null) return 'bad';
-    if (!_observeIdentity(signer, row['signer_public_key'] as String?, row['signer_signing_key'] as String?)) return 'changed';
-    final signing = trust.identity(signer)?.signingKey;
-    if (signing == null) return 'bad';
-    final pq = _observePq(signer, row['signer_kem_public_key'] as String?, row['signer_pq_signing_key'] as String?);
+    // C6: check key consistency WITHOUT persisting TOFU pins until the signature verifies.
+    final id = _observeIdentity(signer, row['signer_public_key'] as String?, row['signer_signing_key'] as String?, persist: false);
+    if (id == 'changed') return 'changed';
+    if (id is! ({String publicKey, String? signingKey}) || id.signingKey == null) return 'bad';
+    final pq = _observePq(signer, row['signer_kem_public_key'] as String?, row['signer_pq_signing_key'] as String?, persist: false);
     if (pq == 'changed') return 'changed';
     final ok = await verifyDeliveryFrom(
-      signingKey: signing,
+      signingKey: id.signingKey!,
       pqSigningKey: pq is ({String kem, String sig}) ? pq.sig : null,
       signature: sig,
       projectId: row['project_id'] as String,
@@ -209,9 +223,11 @@ class SharingService {
       sealed: sealed,
     );
     if (!ok) return 'bad';
+    _observeIdentity(signer, row['signer_public_key'] as String?, row['signer_signing_key'] as String?, persist: true);
+    _observePq(signer, row['signer_kem_public_key'] as String?, row['signer_pq_signing_key'] as String?, persist: true);
     final pid = row['project_id'] as String;
     if (trust.minted(pid) == null && trust.pin(pid, signer) == null) {
-      engine.writeTrust('pin:$pid:$signer', trust.identity(signer)!.publicKey);
+      _writeTrust('pin:$pid:$signer', id.publicKey);
     }
     return 'ok';
   }
@@ -294,8 +310,8 @@ class SharingService {
           !retiredHere(m.key, next) &&
           keyring.projectKey(m.key, next) != null) {
         choose(m.key, next);
-        engine.writeTrust('minted:${m.key}', next);
-        engine.writeTrust('retired:${m.key}:${m.value}', true);
+        _writeTrust('minted:${m.key}', next);
+        _writeTrust('retired:${m.key}:${m.value}', true);
       } else if (keyring.projectKey(m.key, m.value) != null) {
         choose(m.key, m.value);
       }
@@ -307,15 +323,17 @@ class SharingService {
       choose(e.key, e.value);
       if (keyring.projectKey(e.key, e.value) != null) {
         for (final old in serverRetired[e.key] ?? const <String>{}) {
-          if (old != e.value && keyring.projectKey(e.key, old) != null) engine.writeTrust('retired:${e.key}:$old', true);
+          if (old != e.value && keyring.projectKey(e.key, old) != null) _writeTrust('retired:${e.key}:$old', true);
         }
       }
     }
-    for (final b in backfill.values) {
-      try {
-        await api.putProjectKey(b.$1, await wrapProjectKey(b.$3, session.dek, b.$1), b.$2);
-      } on Object {
-        // Tried again at the next hydrate.
+    if (!readOnly) {
+      for (final b in backfill.values) {
+        try {
+          await api.putProjectKey(b.$1, await wrapProjectKey(b.$3, session.dek, b.$1), b.$2);
+        } on Object {
+          // Tried again at the next hydrate.
+        }
       }
     }
     return changed;
@@ -325,7 +343,7 @@ class SharingService {
   /// own (minted) where it owns the project, else accepted; from then on only what the user does
   /// adds trust.
   void recordBaseline() {
-    if (trust.initialized || engine.state.cursor == 0) return;
+    if (readOnly || trust.initialized || engine.state.cursor == 0) return;
     for (final (pid, _, _) in keyring.projectKeys.toList()) {
       final keyId = keyring.canonicalKeyId(pid);
       if (keyId == null || trust.minted(pid) != null || trust.accepted(pid)) continue;
@@ -368,23 +386,53 @@ class SharingService {
     return (pek: pek, keyId: keyId);
   }
 
-  /// Seals [key] to [member] (their pinned key; X-Wing when they published one), signs and stores it.
-  Future<void> _deliver(String projectId, String memberId, Map published, ({Uint8List pek, String keyId}) key) async {
-    final pk = (published['public_key'] as String?)?.toLowerCase();
-    if (pk == null || !_hex64.hasMatch(pk)) throw const ShareError('That account has no encryption key yet.');
-    final pinned = trust.pin(projectId, memberId);
-    if (pinned != null && pinned != pk) throw const ShareError('That person’s keys changed. Check their safety number.');
-    if (pinned == null) engine.writeTrust('pin:$projectId:$memberId', pk);
-    final pq = _observePq(memberId, published['kem_public_key'] as String?, published['pq_signing_public_key'] as String?);
-    if (pq == 'changed') throw const ShareError('That person’s keys changed. Check their safety number.');
-    final kem = pq is ({String kem, String sig}) ? pq.kem : null;
-    final Object sealed = kem != null ? await sealKeyPq(key.pek, kem) : await sealKey(key.pek, pk);
+  /// Validates signing capability, recipient public key, and any existing pins without writing trust.
+  ({String pk, String? kem, Uint8List signing}) _validateDelivery(String projectId, String? memberId, Map published) {
     final signing = session.signingKey;
     if (signing == null) throw const ShareError('This device has no signing key.');
+    final pk = (published['public_key'] as String?)?.toLowerCase();
+    if (pk == null || !_hex64.hasMatch(pk)) throw const ShareError('That account has no encryption key yet.');
+    String? kem;
+    if (memberId != null) {
+      final pinned = trust.pin(projectId, memberId);
+      if (pinned != null && pinned != pk) throw const ShareError('That person’s keys changed. Check their safety number.');
+      final existingId = trust.identity(memberId);
+      if (existingId != null && existingId.publicKey != pk) {
+        throw const ShareError('That person’s keys changed. Check their safety number.');
+      }
+      final publishedSk = (published['signing_public_key'] as String?)?.toLowerCase();
+      if (existingId?.signingKey != null && publishedSk != null && publishedSk != existingId!.signingKey) {
+        throw const ShareError('That person’s keys changed. Check their safety number.');
+      }
+      final pq = _observePq(
+        memberId,
+        published['kem_public_key'] as String?,
+        published['pq_signing_public_key'] as String?,
+        persist: false,
+      );
+      if (pq == 'changed') throw const ShareError('That person’s keys changed. Check their safety number.');
+      kem = pq is ({String kem, String sig}) ? pq.kem : null;
+    }
+    return (pk: pk, kem: kem, signing: signing);
+  }
+
+  /// Seals [key] to [member] (their pinned key; X-Wing when they published one), signs and stores it.
+  Future<void> _deliver(String projectId, String memberId, Map published, ({Uint8List pek, String keyId}) key) async {
+    final checked = _validateDelivery(projectId, memberId, published);
+    final Object sealed = checked.kem != null ? await sealKeyPq(key.pek, checked.kem!) : await sealKey(key.pek, checked.pk);
     final me = await _pqIdentity();
-    final signature = await signDeliveryHybrid(signing, me, projectId: projectId, recipientId: memberId, keyId: key.keyId, sealed: sealed);
+    final signature = await signDeliveryHybrid(
+      checked.signing,
+      me,
+      projectId: projectId,
+      recipientId: memberId,
+      keyId: key.keyId,
+      sealed: sealed,
+    );
     final json = sealed is PqSealedKey ? sealed.toJson() : (sealed as SealedKey).toJson();
     await api.putMemberProjectKey(projectId, memberId, json, key.keyId, signature);
+    if (trust.pin(projectId, memberId) == null) _writeTrust('pin:$projectId:$memberId', checked.pk);
+    _observePq(memberId, published['kem_public_key'] as String?, published['pq_signing_public_key'] as String?, persist: true);
   }
 
   /// SH-4: invites [email] to [projectId] as [role] (editor or commenter). The first invite mints
@@ -398,6 +446,8 @@ class SharingService {
       if (e.status == 404) throw const ShareError('No account with that email on this server.');
       rethrow;
     }
+    // B15: validate signing key, recipient key and existing pins before creating the server invite.
+    _validateDelivery(projectId, published['user_id'] as String?, published);
     final firstShare = !engine.isShared(projectId);
     final key = await canonicalKey(projectId, firstShare: firstShare);
     final member = Member(
@@ -408,6 +458,9 @@ class SharingService {
     // content is re-written under the project key.
     await engine.sync();
     if (firstShare) {
+      if (engine.phase != SyncPhase.idle) {
+        throw ShareError('Sync failed after inviting member: ${engine.lastError ?? engine.phase.name}');
+      }
       engine.rescopeProject(projectId);
       await engine.sync();
     }
@@ -504,8 +557,8 @@ class SharingService {
   /// with the next sync.
   Future<void> accept(String projectId) async {
     if (trust.minted(projectId) != null) throw const ShareError('That is your own project.');
-    engine.writeTrust('accepted:$projectId', true);
     await api.acceptInvite(projectId);
+    engine.writeTrust('accepted:$projectId', true);
     await engine.sync();
   }
 

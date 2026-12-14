@@ -19,7 +19,7 @@ use crate::scope::{
     resolve_scope, shared_project_ids, Repair, RepairReason, Scope,
 };
 use crate::store::{op_entity_id, Store};
-use crate::trust::{read_key_trust, KEY_TRUST_ID};
+use crate::trust::{read_key_trust, KEY_TRUST_UUID};
 
 /// The sync protocol this client speaks (`SYNC_PROTOCOL`).
 pub const SYNC_PROTOCOL: u32 = 7;
@@ -198,6 +198,8 @@ pub struct ProjectKeysResponse {
 #[derive(Debug, Clone)]
 pub struct Page {
     pub operations: Vec<Operation>,
+    /// Number of raw wire operations the server returned on this page (before decode/filtering).
+    pub raw_count: usize,
     pub cursor: u64,
     pub from: Option<u64>,
     pub next: Option<String>,
@@ -224,7 +226,10 @@ fn page_says_legacy_migrated(operations: &[Value], keyring: &Keyring, store: &St
     let trust_ops: Vec<Value> = operations
         .iter()
         .filter(|w| {
-            w.get("entity_id").and_then(Value::as_str) == Some(KEY_TRUST_ID)
+            w.get("entity_id")
+                .and_then(Value::as_str)
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                == Some(KEY_TRUST_UUID)
                 && w.get("op").and_then(Value::as_str) == Some("set")
                 && !w
                     .get("entity")
@@ -250,6 +255,7 @@ pub struct ApiClient {
     transport: Box<dyn Transport>,
     reauthenticate: Option<Reauthenticate>,
     legacy_done: bool,
+    can_write: bool,
     sync_apps: Option<String>,
 }
 
@@ -279,6 +285,7 @@ impl ApiClient {
             transport,
             reauthenticate: None,
             legacy_done: false,
+            can_write: true,
             sync_apps: None,
         }
     }
@@ -307,6 +314,14 @@ impl ApiClient {
 
     pub fn set_legacy_migrated(&mut self, done: bool) {
         self.legacy_done = done;
+    }
+
+    pub fn set_can_write(&mut self, can_write: bool) {
+        self.can_write = can_write;
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.can_write
     }
 
     /// Whether the account's own old-format values were rewritten (locally recorded).
@@ -564,7 +579,7 @@ impl ApiClient {
             let Change::Set { field, value } = &mut op.change else {
                 return Some(op);
             };
-            let trust_state = op.entity == EntityKind::Preference && id == KEY_TRUST_ID;
+            let trust_state = op.entity == EntityKind::Preference && op.entity_id == KEY_TRUST_UUID;
             if !is_encrypted_envelope(value) {
                 // Plaintext in an encrypted field: old-client content before the legacy migration;
                 // after it, only a forgery.
@@ -633,6 +648,7 @@ impl ApiClient {
         }
         Ok(Page {
             operations: out,
+            raw_count: operations.len(),
             cursor,
             from,
             next: None,

@@ -678,11 +678,16 @@ Future<AccountSession> signInWithPasskey(
   final got = await authenticator.get(options);
   final prf = got.prfOutput;
   if (prf == null) throw const PasskeyPrfUnsupported();
-  final auth = await api.passkeyLogin(
-    withoutPrfOutput(got.credential, registration: false),
-    deviceName: deviceName,
-    installKey: installKey,
-  );
+  final Map auth;
+  try {
+    auth = await api.passkeyLogin(withoutPrfOutput(got.credential, registration: false), deviceName: deviceName, installKey: installKey);
+  } on ApiError catch (e) {
+    final body = e.body;
+    if (e.status == 403 && body is Map && body['error'] == 'account_scheduled_deletion') {
+      throw AccountScheduledForDeletion((body['days_remaining'] as num?)?.toInt() ?? 0);
+    }
+    rethrow;
+  }
   final slot = auth['passkey'];
   if (slot is! Map) throw StateError('the sign-in carried no passkey slot');
   final userId = (auth['user'] as Map)['id'] as String;
@@ -702,7 +707,9 @@ Future<AccountSession> signInWithPasskey(
       signing = null;
     }
   }
-  return _sessionOf(api, auth, dek: dek, privateKey: pk, publicKey: auth['public_key'] as String?, signingKey: signing);
+  final session = _sessionOf(api, auth, dek: dek, privateKey: pk, publicKey: auth['public_key'] as String?, signingKey: signing);
+  await ensurePqIdentity(api, auth, dek);
+  return session;
 }
 
 /// SY-P-3: removes a passkey; [proof] confirms the owner.

@@ -9,8 +9,10 @@ import 'package:atlas_client/account.dart';
 import 'package:atlas_client/api.dart';
 import 'package:atlas_client/crypto/api_token.dart';
 import 'package:atlas_client/crypto/bytes.dart';
+import 'package:atlas_client/crypto/keys.dart';
 import 'package:atlas_sdk/atlas_sdk.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:test/test.dart';
 
 final server = Platform.environment['ATLAS_TEST_SERVER'] ?? 'http://127.0.0.1:8787';
@@ -46,6 +48,47 @@ void main() async {
 
   test('refuses a malformed token before any request', () async {
     await expectLater(TokenSession.connect(serverUrl: server, token: 'atlas_pat_nope'), throwsA(isA<InvalidApiToken>()));
+  });
+
+  test('read-only API token connects without trust writes and supports close()', () async {
+    final parts = generateApiToken();
+    final dek = generateKey();
+    final kp = await generateUserKeypair();
+    const uid = '00000000-0000-4000-8000-000000000099';
+    final wraps = await wrapKeysForApiToken(parts, uid, dek: dek, privateKey: kp.secretKey);
+    var pushed = false;
+    final mock = MockClient((req) async {
+      if (req.url.path == '/auth/api-token/session') {
+        return http.Response(
+          jsonEncode({'access_token': 'tok', 'user_id': uid, 'write': false, 'public_key': kp.publicKey, ...wraps}),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      if (req.url.path == '/sync/push') {
+        pushed = true;
+        return http.Response(jsonEncode({'error': 'read only', 'code': 'api_token_read_only'}), 403);
+      }
+      if (req.url.path == '/sync/snapshot') {
+        return http.Response(jsonEncode({'cursor': 1, 'operations': []}), 200);
+      }
+      if (req.url.path == '/sync/pull') {
+        return http.Response(jsonEncode({'cursor': 1, 'operations': []}), 200);
+      }
+      if (req.url.path == '/project-keys') {
+        return http.Response(jsonEncode({'keys': [], 'canonical': {}}), 200);
+      }
+      if (req.url.path == '/sync/legacy/keys') {
+        return http.Response(jsonEncode({'error': 'not found'}), 404);
+      }
+      return http.Response('{}', 200);
+    });
+
+    final s = await TokenSession.connect(serverUrl: 'https://example.test', token: formatApiToken(parts), client: mock);
+    expect(s.canWrite, isFalse);
+    expect(pushed, isFalse);
+    expect(s.engine.state.outbox, isEmpty);
+    s.close();
   });
 
   test('syncs a kind only an app definition names, sealed, to another device', () async {

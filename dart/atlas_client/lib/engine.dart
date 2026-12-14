@@ -25,6 +25,18 @@ class SyncedEntity {
   String? kind;
   final lww = LwwEntity();
 
+  /// C7: kindless deletes carrying `access` or `scope` that cannot be checked against
+  /// `forgedAccess` / `isPersonalOnly` until [kind] resolves.
+  final pendingDeletes = <({Hlc ts, String? access, String? scope})>[];
+
+  SyncedEntity _clone() {
+    final c = SyncedEntity(kind);
+    c.lww.fields.addAll(lww.fields);
+    c.lww.deletedAt = lww.deletedAt;
+    c.pendingDeletes.addAll(pendingDeletes);
+    return c;
+  }
+
   /// [stamp] writes a stamp (SY-S-12: compact, against the state's node table).
   Map<String, Object?> toJson([Object Function(Hlc)? stamp]) {
     final w = stamp ?? (Hlc t) => t.toJson();
@@ -34,6 +46,10 @@ class SyncedEntity {
         for (final e in lww.fields.entries) e.key: [e.value.value, w(e.value.ts)],
       },
       if (lww.deletedAt != null) 'd': w(lww.deletedAt!),
+      if (pendingDeletes.isNotEmpty)
+        'pd': [
+          for (final d in pendingDeletes) {'ts': w(d.ts), if (d.access != null) 'access': d.access, if (d.scope != null) 'scope': d.scope},
+        ],
     };
   }
 
@@ -45,6 +61,9 @@ class SyncedEntity {
       e.lww.set(f.key as String, pair[0], r(pair[1]));
     }
     if (j['d'] != null) e.lww.delete(r(j['d']));
+    for (final d in (j['pd'] as List? ?? const []).cast<Map>()) {
+      e.pendingDeletes.add((ts: r(d['ts']), access: d['access'] as String?, scope: d['scope'] as String?));
+    }
     return e;
   }
 }
@@ -121,6 +140,10 @@ class SyncState {
   /// SY-S-14: queued changes dropped since their project was left, until the notice is cleared.
   int leftDiscarded = 0;
 
+  /// SY-S-8 / C11: persisted flag set when the next round must rebuild from a snapshot before
+  /// diffing or pushing local edits (410 cursor_expired, refused-op undo, or explicit resync).
+  bool resetPending = false;
+
   /// What the app held at the last diff or rebuild: local edits are the differences from it
   /// (a three-way merge, so a remote change merged but not yet shown is never taken for a revert).
   Map<String, MappedEntity> baseline = {};
@@ -148,6 +171,7 @@ class SyncState {
     if (locked.isNotEmpty) 'locked': locked,
     if (rejected.isNotEmpty) 'rejected': [for (final r in rejected) r.toJson()],
     if (leftDiscarded != 0) 'leftDiscarded': leftDiscarded,
+    if (resetPending) 'resetPending': true,
   };
 
   static SyncState fromJson(Map j) {
@@ -155,6 +179,7 @@ class SyncState {
       ..cursor = j['cursor'] as int? ?? 0
       ..clock = j['clock'] == null ? null : Hlc.fromJson(j['clock'] as Map)
       ..clockOffset = (j['clockOffset'] as num?)?.toInt() ?? 0
+      ..resetPending = j['resetPending'] == true
       ..baseline = {
         for (final e in (j['baseline'] as Map? ?? const {}).entries)
           e.key as String: MappedEntity((e.value as Map)['k'] as String, ((e.value as Map)['f'] as Map).cast<String, Object?>()),
@@ -329,8 +354,8 @@ class SyncEngine with Listeners {
     return n;
   }
 
-  Future<void>? _running;
-  Completer<void>? _again;
+  Future<({SyncPhase phase, Object? error})>? _running;
+  Completer<({SyncPhase phase, Object? error})>? _again;
 
   int get pending => state.outbox.length;
 
@@ -390,7 +415,10 @@ class SyncEngine with Listeners {
         if (base != null && policy.linkFields.contains(f.key) && !moved.containsKey(id)) moved[id] = _scopeOf(kind, id);
         (written[id] ??= {}).add(f.key);
         ent ??= state.entities[id] = SyncedEntity(kind);
-        ent.kind ??= kind;
+        if (ent.kind == null) {
+          ent.kind = kind;
+          _drainPendingDeletes(ent);
+        }
         emit(Operation.set(id: _uuid(), entity: kind, entityId: id, field: f.key, value: f.value, ts: _tick()), ent);
       }
     }
@@ -407,16 +435,46 @@ class SyncEngine with Listeners {
     return made;
   }
 
+  bool _drainPendingDeletes(SyncedEntity ent) {
+    final kind = ent.kind;
+    if (kind == null || ent.pendingDeletes.isEmpty) return false;
+    var changed = false;
+    for (final pd in ent.pendingDeletes) {
+      if (!policy.forgedAccess(kind, pd.access) && !(pd.scope != null && policy.isPersonalOnly(kind))) {
+        changed |= ent.lww.delete(pd.ts);
+      }
+    }
+    ent.pendingDeletes.clear();
+    return changed;
+  }
+
   /// Merges decoded remote ops; true when any won.
-  bool _apply(List<Operation> ops) {
+  bool _apply(List<Operation> ops, {Map<String, SyncedEntity>? entities, HlcClock? clock}) {
+    final target = entities ?? state.entities;
+    final clk = clock ?? _clock;
+    final live = entities == null;
     var changed = false;
     for (final op in ops) {
-      _clock.update(op.ts, _now());
-      state.clock = _clock.current;
-      final kind = op.entity == 'todo.sealed' ? null : op.entity;
-      final ent = state.entities[op.entityId] ??= SyncedEntity(kind);
+      clk.update(op.ts, _now());
+      if (live) state.clock = clk.current;
+      final kind = policy.isSealedWireKind(op.entity) ? null : op.entity;
+      final ent = target[op.entityId] ??= SyncedEntity(kind);
+      final wasKindless = ent.kind == null;
       if (kind != null) ent.kind ??= kind;
-      changed |= op.isDelete ? ent.lww.delete(op.ts) : ent.lww.set(op.field!, op.value, op.ts);
+      if (wasKindless && ent.kind != null) changed |= _drainPendingDeletes(ent);
+      if (op.isDelete) {
+        if (ent.kind != null) {
+          if (!policy.forgedAccess(ent.kind!, op.access) && !(op.scope != null && policy.isPersonalOnly(ent.kind!))) {
+            changed |= ent.lww.delete(op.ts);
+          }
+        } else if (op.access == 'contribute' || op.scope != null) {
+          ent.pendingDeletes.add((ts: op.ts, access: op.access, scope: op.scope));
+        } else {
+          changed |= ent.lww.delete(op.ts);
+        }
+      } else {
+        changed |= ent.lww.set(op.field!, op.value, op.ts);
+      }
     }
     return changed;
   }
@@ -439,7 +497,8 @@ class SyncEngine with Listeners {
   /// The key an op is sealed with; null defers it (a shared project whose key is not here).
   ScopeKey? _keyFor(Operation op) => keyForEntity(op.entity, op.entityId);
 
-  /// The key an entity of [kind] is sealed with now; null while a shared project's key is missing.
+  /// The key an entity of [kind] is sealed with now; null while its scope is unknown or a shared
+  /// project's key is missing.
   ScopeKey? keyForEntity(String kind, String id) {
     final scope = policy.resolveScope(
       kind,
@@ -447,6 +506,7 @@ class SyncEngine with Listeners {
       rawField: (k, id, f) => state.entities[id]?.lww.fields[f]?.value,
       exists: (k, id) => state.entities.containsKey(id),
     );
+    if (scope == 'unknown') return null;
     if (scope.startsWith('project:')) {
       final pid = scope.substring(8);
       if (_sharedProject(pid)) {
@@ -688,40 +748,36 @@ class SyncEngine with Listeners {
   /// SY-S-15: drops the merged state and the cursor, keeps the queue, and runs a round that takes
   /// a fresh snapshot with the queue on top. Throws what kept the round from finishing.
   Future<void> resync() async {
-    resetPending = true;
-    await sync();
-    if (phase != SyncPhase.idle) {
-      final e = lastError;
-      throw e ?? StateError('sync did not finish');
+    state.resetPending = true;
+    await save?.call(state);
+    final r = await _syncOutcome();
+    if (r.phase != SyncPhase.idle) {
+      throw r.error ?? StateError('sync did not finish');
     }
   }
 
   /// Set when the server purged ops above the cursor (HTTP 410, socket close 4410): the next round
-  /// rebuilds from a snapshot (SY-S-8).
-  bool resetPending = false;
-
-  /// SY-S-8: the merged state from a fresh snapshot, with the outbox re-applied on top. Entities the
-  /// server purged (a delete this device never received) disappear instead of lingering.
-  void _resetEntities() {
-    state.entities.clear();
-    state.cursor = 0;
-    for (final op in state.outbox) {
-      final ent = state.entities[op.entityId] ??= SyncedEntity(op.entity);
-      op.isDelete ? ent.lww.delete(op.ts) : ent.lww.set(op.field!, op.value, op.ts);
-    }
-  }
+  /// rebuilds from a snapshot (SY-S-8). Persisted in [SyncState.resetPending].
+  bool get resetPending => state.resetPending;
+  set resetPending(bool value) => state.resetPending = value;
 
   Future<bool> _pull() async {
-    if (resetPending) {
-      resetPending = false;
-      _resetEntities();
+    if (state.resetPending) {
+      await _pullSnapshot(reset: true);
+      await _pullIncremental();
+      return true;
     }
     try {
-      return await _pullFrom();
+      var changed = false;
+      if (state.cursor == 0) changed |= await _pullSnapshot(reset: false);
+      changed |= await _pullIncremental();
+      return changed;
     } on ApiError catch (e) {
       if (e.status != 410 || (e.code != null && e.code != 'cursor_expired')) rethrow;
-      _resetEntities();
-      await _pullFrom();
+      state.resetPending = true;
+      await save?.call(state);
+      await _pullSnapshot(reset: true);
+      await _pullIncremental();
       return true;
     }
   }
@@ -825,23 +881,62 @@ class SyncEngine with Listeners {
     return ops;
   }
 
-  Future<bool> _pullFrom() async {
+  /// Stages a full snapshot into fresh maps and swaps into [state] atomically only on completion,
+  /// so a failed mid-snapshot pull never wipes local state or locked ops (C11, B14).
+  Future<bool> _pullSnapshot({required bool reset}) async {
+    final stagedEntities = <String, SyncedEntity>{
+      if (!reset)
+        for (final e in state.entities.entries) e.key: e.value._clone(),
+    };
+    final stagedLocked = <Map<String, Object?>>[if (!reset) ...state.locked];
+    final stagedClock = HlcClock(state.node);
+    if (state.clock != null) stagedClock.rewind(state.clock!);
+    if (reset) {
+      for (final op in state.outbox) {
+        final ent = stagedEntities[op.entityId] ??= SyncedEntity(op.entity);
+        op.isDelete ? ent.lww.delete(op.ts) : ent.lww.set(op.field!, op.value, op.ts);
+      }
+    }
+    var changed = false;
+    String? kindOf(String id) => stagedEntities[id]?.kind;
+    bool stagedLegacyOpen() => stagedEntities[keyTrustId]?.lww.visible['legacy_migrated'] != true;
+    String? next;
+    var cursor = 0;
+    do {
+      final page = await api.snapshot(next: next);
+      final report = DecodeReport();
+      final decoded = await codec.decode(
+        page['operations'] as List,
+        keyring,
+        kindOf: kindOf,
+        report: report,
+        legacyOpen: stagedLegacyOpen(),
+      );
+      changed |= _apply(decoded, entities: stagedEntities, clock: stagedClock);
+      final have = {for (final o in stagedLocked) o['id']};
+      stagedLocked.addAll(report.locked.where((o) => !have.contains(o['id'])));
+      cursor = page['cursor'] as int? ?? cursor;
+      next = page['next'] as String?;
+    } while (next != null);
+    state.entities
+      ..clear()
+      ..addAll(stagedEntities);
+    state.locked
+      ..clear()
+      ..addAll(stagedLocked);
+    state.cursor = cursor;
+    if (state.clock != null || stagedClock.current != Hlc(0, 0, state.node)) {
+      _clock.rewind(stagedClock.current);
+      state.clock = _clock.current;
+    }
+    state.resetPending = false;
+    await save?.call(state);
+    return changed || reset;
+  }
+
+  Future<bool> _pullIncremental() async {
     var changed = false;
     String? kindOf(String id) => state.entities[id]?.kind;
-    if (state.cursor == 0) {
-      String? next;
-      var cursor = 0;
-      do {
-        final page = await api.snapshot(next: next);
-        final report = DecodeReport();
-        changed |= _apply(await codec.decode(page['operations'] as List, keyring, kindOf: kindOf, report: report, legacyOpen: legacyOpen));
-        _keepLocked(report);
-        cursor = page['cursor'] as int? ?? cursor;
-        next = page['next'] as String?;
-      } while (next != null);
-      state.cursor = cursor;
-      await save?.call(state);
-    }
     while (true) {
       final page = await api.pull(state.cursor);
       final ops = page['operations'] as List;
@@ -858,31 +953,57 @@ class SyncEngine with Listeners {
   }
 
   /// A round; while one runs, the one queued after it (so what changed meanwhile is in it).
-  Future<void> sync() {
-    if (_running != null) return (_again ??= Completer<void>()).future;
-    return _running = _round().whenComplete(() {
-      _running = null;
+  Future<void> sync() => _syncOutcome().then((_) {});
+
+  Future<({SyncPhase phase, Object? error})> _syncOutcome() {
+    if (_running != null) return (_again ??= Completer<({SyncPhase phase, Object? error})>()).future;
+    final done = Completer<({SyncPhase phase, Object? error})>();
+    _running = done.future;
+    _round().then((result) {
       final again = _again;
       _again = null;
-      if (again != null) again.complete(sync());
+      if (again == null) {
+        _running = null;
+        done.complete(result);
+        return;
+      }
+      // Keep _running pointing at the queued follow-up and start it on the next event-loop turn
+      // so awaiters of `done` observe this round's finished `phase` before the next round starts.
+      _running = again.future;
+      done.complete(result);
+      Timer.run(() {
+        _running = null;
+        again.complete(_syncOutcome());
+      });
     });
+    return done.future;
   }
 
-  Future<void> _round() async {
+  Future<({SyncPhase phase, Object? error})> _round() async {
     phase = SyncPhase.syncing;
     notifyListeners();
     try {
       await beforeRound?.call();
+      final initial = state.cursor == 0;
       var revived = false;
-      if (hydrateKeys != null && await hydrateKeys!()) revived = await reviveLocked();
-      diffLocal();
-      await save?.call(state);
-      await _push();
-      final reset = resetPending;
+      // C5: on initial sync (cursor == 0), pull first so keyTrustId is loaded before opening deliveries.
+      if (!initial && !state.resetPending && hydrateKeys != null && await hydrateKeys!()) {
+        revived = await reviveLocked();
+      }
+      // C11: while resetPending is true, skip local diff and push until the snapshot completes cleanly.
+      if (!state.resetPending) {
+        diffLocal();
+        await save?.call(state);
+        await _push();
+      }
+      final reset = state.resetPending;
       final members = _membersSignature();
       var changed = await _pull() || reset || revived;
       _undo = false; // the pull above rebuilt from a snapshot without the refused ops
-      if (hydrateKeys != null && _membersSignature() != members && await hydrateKeys!()) changed |= await reviveLocked();
+      if (hydrateKeys != null && (initial || reset || _membersSignature() != members)) {
+        final hydrated = await hydrateKeys!();
+        if (hydrated || initial || reset) changed |= await reviveLocked();
+      }
       diffLocal(); // edits made while the network was busy
       if (changed) _rebuild();
       await save?.call(state);
@@ -908,6 +1029,7 @@ class SyncEngine with Listeners {
       atlasLog('sync failed: $e\n$st');
     }
     notifyListeners();
+    return (phase: phase, error: lastError);
   }
 
   String _membersSignature() => [

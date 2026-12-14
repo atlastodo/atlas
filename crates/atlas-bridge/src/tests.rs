@@ -107,3 +107,43 @@ fn reproduces_shared_vectors_through_the_surface() {
         assert_eq!(hex_root, v["root_key"].as_str().unwrap());
     }
 }
+
+#[test]
+fn rejects_out_of_range_numbers_and_invalid_utf8() {
+    let key = ok("generateKey", json!({}));
+    let header = ok("blobHeader", json!({}));
+    assert_eq!(
+        err(
+            "sealBlobChunk",
+            json!({"aek": key, "header": header, "index": (u32::MAX as u64) + 1, "chunk": ""}),
+        ),
+        "bad_args"
+    );
+    assert_eq!(
+        err(
+            "openBlobChunk",
+            json!({"aek": key, "header": header, "index": (u32::MAX as u64) + 1, "sealed": ""}),
+        ),
+        "bad_args"
+    );
+    assert_eq!(
+        err("sealedBlobSize", json!({"plainSize": 10, "chunkSize": 0})),
+        "crypto"
+    );
+    assert_eq!(
+        err("maxPlainSize", json!({"blobSize": 100, "chunkSize": 0})),
+        "crypto"
+    );
+    assert_eq!(err("paddedLength", json!({"n": u64::MAX})), "crypto");
+
+    // Invalid UTF-8 in FFI returns bad_args rather than lossy substitution.
+    let bad = b"\xff\xfe\0";
+    let method = b"version\0";
+    unsafe {
+        let ptr = crate::ffi::atlas_bridge_call(method.as_ptr().cast(), bad.as_ptr().cast());
+        let out = std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+        crate::ffi::atlas_bridge_free(ptr);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["err"]["code"], "bad_args");
+    }
+}

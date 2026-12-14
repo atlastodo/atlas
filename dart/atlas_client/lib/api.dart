@@ -95,8 +95,16 @@ class NetworkError implements Exception {
 }
 
 const _credentialPaths = {
-  '/auth/login', '/auth/signup', '/auth/refresh', '/auth/logout', '/auth/recover', '/auth/recovery-keys', '/auth/salt', //
+  '/auth/login',
+  '/auth/signup',
+  '/auth/refresh',
+  '/auth/logout',
+  '/auth/recover',
+  '/auth/recovery-keys',
+  '/auth/salt',
   '/auth/api-token/session',
+  '/auth/account/cancel-deletion',
+  '/auth/passkeys/login',
 };
 
 class AuthTokens {
@@ -134,11 +142,25 @@ class AtlasApi {
 
   String? accessToken;
   String? refreshToken;
+  int _sessionGen = 0;
+  int _rotateCount = 0;
   Future<void>? _refreshing;
 
   void setTokens(String? access, String? refresh) {
+    _sessionGen++;
     accessToken = access;
     refreshToken = refresh;
+  }
+
+  bool _shouldRetryAuth(ApiError e, [String? path]) =>
+      e.status == 401 && e.code != 'api_token_expired' && _canRenew && (path == null || !_credentialPaths.contains(path.split('?').first));
+
+  Future<bool> _renew(String? sentToken, int sentGen, int sentRotate) async {
+    if (_sessionGen != sentGen) return false;
+    // Another request already rotated the token while ours was in flight: skip double rotation.
+    if (accessToken != null && (accessToken != sentToken || _rotateCount != sentRotate)) return true;
+    await (_refreshing ??= _rotate(sentGen).whenComplete(() => _refreshing = null));
+    return _sessionGen == sentGen && accessToken != null && (accessToken != sentToken || _rotateCount != sentRotate);
   }
 
   Future<Object?> _raw(String method, String path, [Object? body]) async {
@@ -151,7 +173,7 @@ class AtlasApi {
     if (body != null) req.body = jsonEncode(body);
     final http.Response res;
     try {
-      res = await http.Response.fromStream(await _http.send(req).timeout(timeout));
+      res = await http.Response.fromStream(await _http.send(req).timeout(timeout)).timeout(timeout);
     } on TimeoutException {
       throw NetworkError('Network request timed out after ${timeout.inMilliseconds}ms');
     } catch (e) {
@@ -175,28 +197,43 @@ class AtlasApi {
   }
 
   Future<T> request<T>(String method, String path, [Object? body]) async {
+    final sentToken = accessToken, sentGen = _sessionGen, sentRotate = _rotateCount;
     try {
       return await _raw(method, path, body) as T;
     } on ApiError catch (e) {
-      if (e.status == 401 && _canRenew && !_credentialPaths.contains(path.split('?').first)) {
-        await (_refreshing ??= _rotate().whenComplete(() => _refreshing = null));
+      if (_shouldRetryAuth(e, path) && await _renew(sentToken, sentGen, sentRotate)) {
         return await _raw(method, path, body) as T;
       }
       rethrow;
     }
   }
 
-  Future<void> _rotate() async {
-    if (refreshToken == null) {
-      accessToken = await reauthenticate!();
+  Future<void> _rotate(int gen) async {
+    final rt = refreshToken;
+    if (rt == null) {
+      try {
+        final next = await reauthenticate!();
+        if (_sessionGen != gen) return;
+        accessToken = next;
+        _rotateCount++;
+      } on ApiError catch (e) {
+        if (_sessionGen == gen && (e.status == 401 || e.status == 403)) {
+          setTokens(null, null);
+          onAuthExpired?.call();
+        }
+        rethrow;
+      }
       return;
     }
     try {
-      final auth = await _raw('POST', '/auth/refresh', {'refresh_token': refreshToken}) as Map;
-      setTokens(auth['access_token'] as String, auth['refresh_token'] as String);
+      final auth = await _raw('POST', '/auth/refresh', {'refresh_token': rt}) as Map;
+      if (_sessionGen != gen) return;
+      accessToken = auth['access_token'] as String;
+      refreshToken = auth['refresh_token'] as String;
+      _rotateCount++;
       onTokens?.call(AuthTokens(accessToken!, refreshToken!));
     } on ApiError catch (e) {
-      if (e.status == 401 || e.status == 403) {
+      if (_sessionGen == gen && (e.status == 401 || e.status == 403)) {
         setTokens(null, null);
         onAuthExpired?.call();
       }
@@ -228,8 +265,9 @@ class AtlasApi {
       });
     if (body != null) req.bodyBytes = body;
     final http.Response res;
+    final blobTimeout = timeout * 4;
     try {
-      res = await http.Response.fromStream(await _http.send(req).timeout(timeout * 4));
+      res = await http.Response.fromStream(await _http.send(req).timeout(blobTimeout)).timeout(blobTimeout);
     } on TimeoutException {
       throw NetworkError('Blob request timed out');
     } catch (e) {
@@ -242,6 +280,7 @@ class AtlasApi {
       } on FormatException {
         data = null;
       }
+      if (res.statusCode == 426) throw UpgradeRequired(data is Map ? data['min_protocol'] as int? : null, data);
       final msg = data is Map && data['error'] is String ? data['error'] as String : (res.reasonPhrase ?? 'HTTP ${res.statusCode}');
       throw ApiError(res.statusCode, msg, data);
     }
@@ -249,12 +288,14 @@ class AtlasApi {
   }
 
   Future<http.Response> _blob(String method, String path, [Uint8List? body]) async {
+    final sentToken = accessToken, sentGen = _sessionGen, sentRotate = _rotateCount;
     try {
       return await _blobRaw(method, path, body);
     } on ApiError catch (e) {
-      if (e.status != 401 || !_canRenew) rethrow;
-      await (_refreshing ??= _rotate().whenComplete(() => _refreshing = null));
-      return _blobRaw(method, path, body);
+      if (_shouldRetryAuth(e) && await _renew(sentToken, sentGen, sentRotate)) {
+        return _blobRaw(method, path, body);
+      }
+      rethrow;
     }
   }
 

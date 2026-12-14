@@ -42,6 +42,13 @@ void main() {
     const ts = Hlc(10, 0, '00000000-0000-0000-0000-0000000000af');
     expect(successorHlc(ts), const Hlc(10, 0, '00000000-0000-0000-0000-0000000000b0'));
     expect(successorHlc(const Hlc(1, 2, 'ffffffff-ffff-ffff-ffff-ffffffffffff')), const Hlc(1, 3, '00000000-0000-0000-0000-000000000000'));
+    // B17: carrying past maxHlcCounter advances wallMs and resets counter to 0.
+    for (final c in [maxHlcCounter, maxHlcCounter + 1]) {
+      final atLimit = Hlc(5, c, 'ffffffff-ffff-ffff-ffff-ffffffffffff');
+      final next = successorHlc(atLimit);
+      expect(next > atLimit, isTrue);
+      expect(next, const Hlc(6, 0, '00000000-0000-0000-0000-000000000000'));
+    }
     expect(() => successorHlc(const Hlc(1, 0, 'device')), throwsArgumentError);
   });
 

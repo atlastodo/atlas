@@ -319,19 +319,24 @@ fn field_aad(at: FieldLocation<'_>, scope: &KeyScope, kid: &str) -> Vec<u8> {
 
 /// The padded size for `n` bytes plus the pad marker: at least 32, powers of two to 1 KiB, then
 /// whole KiB.
-pub fn padded_length(n: usize) -> usize {
+pub fn padded_length(n: usize) -> CryptoResult<usize> {
     padded_length_from(n, 32)
 }
 
 /// [`padded_length`] with another smallest bucket (`min`, a power of two).
-pub fn padded_length_from(n: usize, min: usize) -> usize {
-    let needed = n + 1;
+pub fn padded_length_from(n: usize, min: usize) -> CryptoResult<usize> {
+    let needed = n
+        .checked_add(1)
+        .ok_or_else(|| CryptoError::new("padded length overflow"))?;
     if needed <= min {
-        min
+        Ok(min)
     } else if needed <= 1024 {
-        needed.next_power_of_two()
+        Ok(needed.next_power_of_two())
     } else {
-        needed.div_ceil(1024) * 1024
+        needed
+            .div_ceil(1024)
+            .checked_mul(1024)
+            .ok_or_else(|| CryptoError::new("padded length overflow"))
     }
 }
 
@@ -340,7 +345,8 @@ pub fn pad_plaintext(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn pad_plaintext_from(data: &[u8], min: usize) -> Vec<u8> {
-    let mut out = vec![0u8; padded_length_from(data.len(), min)];
+    let len = padded_length_from(data.len(), min).expect("slice length fits padded length");
+    let mut out = vec![0u8; len];
     out[..data.len()].copy_from_slice(data);
     out[data.len()] = 0x80;
     out
@@ -545,10 +551,12 @@ pub fn x25519_public_key(secret: &[u8; 32]) -> String {
     hex::encode(PublicKey::from(&StaticSecret::from(*secret)).as_bytes())
 }
 
-fn x25519_shared(secret: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
-    *StaticSecret::from(*secret)
-        .diffie_hellman(&PublicKey::from(*public))
-        .as_bytes()
+pub(crate) fn x25519_shared(secret: &[u8; 32], public: &[u8; 32]) -> CryptoResult<[u8; 32]> {
+    let shared = StaticSecret::from(*secret).diffie_hellman(&PublicKey::from(*public));
+    if !shared.was_contributory() {
+        return Err(CryptoError::new("non-contributory X25519 key"));
+    }
+    Ok(*shared.as_bytes())
 }
 
 pub fn seal_key_with(
@@ -558,7 +566,7 @@ pub fn seal_key_with(
     iv: [u8; 12],
 ) -> CryptoResult<SealedKey> {
     let recipient = from_hex32(recipient_public_hex)?;
-    let shared = x25519_shared(&ephemeral_secret, &recipient);
+    let shared = x25519_shared(&ephemeral_secret, &recipient)?;
     let key = hkdf32(&shared, None, "atlas-seal-v1");
     Ok(SealedKey {
         ephemeral_public_key: x25519_public_key(&ephemeral_secret),
@@ -572,7 +580,7 @@ pub fn seal_key(target: &[u8], recipient_public_hex: &str) -> CryptoResult<Seale
 
 pub fn unseal_key(sealed: &SealedKey, recipient_secret: &[u8; 32]) -> CryptoResult<Vec<u8>> {
     let ephemeral = from_hex32(&sealed.ephemeral_public_key)?;
-    let shared = x25519_shared(recipient_secret, &ephemeral);
+    let shared = x25519_shared(recipient_secret, &ephemeral)?;
     let key = hkdf32(&shared, None, "atlas-seal-v1");
     decrypt_aes_gcm(&key, &sealed.encrypted_key, &[])
 }

@@ -15,8 +15,8 @@ use crate::crypto::{
 use crate::error::Result;
 use crate::store::Store;
 use crate::trust::{
-    observe_identity, observe_pq_identity, pin_member_key, record_minted_key, record_retired_key,
-    IdentityStatus, KeyTrust,
+    observe_identity, observe_pq_identity, pin_member_key, read_key_trust, record_minted_key,
+    record_retired_key, IdentityStatus, KeyTrust,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -162,12 +162,21 @@ fn check_delivery(
     let Some(sealed) = parsed(&row.encrypted_pek).and_then(|v| AnySealed::parse(&v)) else {
         return Verdict::Bad;
     };
-    let mut store = store;
+    // Read live pins (including any written by earlier verified deliveries in this loop) without
+    // persisting anything yet: TOFU pins are written ONLY after the signature verifies.
+    let live_trust;
+    let current_trust = match store.as_deref() {
+        Some(s) => {
+            live_trust = read_key_trust(s);
+            &live_trust
+        }
+        None => trust,
+    };
     // Once the signer's post-quantum keys are pinned only a hybrid signature counts, and keys the
     // server stripped or swapped read as a changed identity.
     let pq = observe_pq_identity(
-        store.as_deref_mut(),
-        trust,
+        None,
+        current_trust,
         signer,
         row.signer_kem_public_key.as_deref(),
         row.signer_pq_signing_key.as_deref(),
@@ -176,8 +185,8 @@ fn check_delivery(
         return Verdict::Changed;
     }
     let (status, pinned) = observe_identity(
-        store.as_deref_mut(),
-        trust,
+        None,
+        current_trust,
         signer,
         row.signer_public_key.as_deref(),
         row.signer_signing_key.as_deref(),
@@ -205,9 +214,25 @@ fn check_delivery(
     ) {
         return Verdict::Bad;
     }
-    let pin = format!("{}:{signer}", row.project_id);
     if let Some(s) = store {
-        if trust.minted_key(&row.project_id).is_none() && !trust.pins.contains_key(&pin) {
+        observe_identity(
+            Some(s),
+            current_trust,
+            signer,
+            row.signer_public_key.as_deref(),
+            row.signer_signing_key.as_deref(),
+        );
+        observe_pq_identity(
+            Some(s),
+            current_trust,
+            signer,
+            row.signer_kem_public_key.as_deref(),
+            row.signer_pq_signing_key.as_deref(),
+        );
+        let pin = format!("{}:{signer}", row.project_id);
+        if current_trust.minted_key(&row.project_id).is_none()
+            && !current_trust.pins.contains_key(&pin)
+        {
             pin_member_key(s, &row.project_id, signer, &pinned.public_key);
         }
     }
@@ -267,8 +292,9 @@ pub fn hydrate_project_keys(
 
     let mut stored = BTreeSet::new();
     for row in &response.keys {
-        let bound = as_payload(&row.encrypted_pek).is_some()
-            && row.encrypted_pek.get("v").and_then(Value::as_f64) == Some(2.0);
+        let bound = parsed(&row.encrypted_pek).is_some_and(|v| {
+            as_payload(&v).is_some() && v.get("v").and_then(Value::as_f64) == Some(2.0)
+        });
         if row.kind == "wrapped" && !row.key_id.is_empty() && bound {
             stored.insert(format!("{}/{}", row.project_id, row.key_id));
         }
@@ -434,12 +460,14 @@ pub fn hydrate_project_keys(
         keyring.set_retired_keys(&p, ids);
     }
 
-    for (p, k, pek) in to_backfill {
-        let Ok(wrapped) = wrap_project_key(&pek, keyring.dek(), &p) else {
-            continue;
-        };
-        if api.put_project_key(&p, &wrapped, &k).is_ok() {
-            result.backfilled += 1;
+    if opts.record {
+        for (p, k, pek) in to_backfill {
+            let Ok(wrapped) = wrap_project_key(&pek, keyring.dek(), &p) else {
+                continue;
+            };
+            if api.put_project_key(&p, &wrapped, &k).is_ok() {
+                result.backfilled += 1;
+            }
         }
     }
     Ok(result)

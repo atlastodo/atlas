@@ -85,8 +85,8 @@ fn apply_aside(store: &mut Store, aside: Aside) {
     for pending in aside.sealed {
         store.add_sealed(pending);
     }
-    for (id, ts, op) in aside.tombstones {
-        store.add_pending_tombstone(&id, ts, op);
+    for tombstone in aside.tombstones {
+        store.add_pending_tombstone(tombstone);
     }
 }
 
@@ -125,8 +125,15 @@ fn may_reencode(store: &Store, user: Option<&str>, kind: &str, id: &str) -> bool
     else {
         return false;
     };
-    *kind != EntityKind::Project
-        || mine.fields.get("role").and_then(|v| v.as_str()) == Some("owner")
+    let role = mine.fields.get("role").and_then(|v| v.as_str());
+    if *kind == EntityKind::Project {
+        return role == Some("owner");
+    }
+    if crate::apps::access_of(kind) == atlas_core::Access::Contribute {
+        matches!(role, Some("owner" | "editor" | "commenter"))
+    } else {
+        matches!(role, Some("owner" | "editor"))
+    }
 }
 
 /// The ops that re-encode `kind` entity `id` from `store`'s copy, each field and the tombstone
@@ -201,11 +208,26 @@ impl SyncClient {
         self.clock_skew
     }
 
+    pub fn legacy_done(&self) -> bool {
+        self.legacy_done
+    }
+
     pub fn sync(&mut self, cx: &mut SyncContext<'_>) -> Result<SyncResult> {
+        self.sync_inner(cx, true)
+    }
+
+    /// One sync cycle without running the protocol 6 legacy migration pass yet (used on initial
+    /// sync before project keys have been hydrated).
+    pub fn sync_without_legacy(&mut self, cx: &mut SyncContext<'_>) -> Result<SyncResult> {
+        self.sync_inner(cx, false)
+    }
+
+    fn sync_inner(&mut self, cx: &mut SyncContext<'_>, run_legacy: bool) -> Result<SyncResult> {
         let unsynced = cx.store.unsynced_ops();
         self.cycle_repairs.clear();
+        let mut pushed = 0;
         if !unsynced.is_empty() {
-            self.push_outbox(cx, unsynced.clone())?;
+            pushed += self.push_outbox(cx, unsynced)?;
         }
         let pulled = match self.pull_phase(cx) {
             Err(e) if is_cursor_expired(&e) => {
@@ -230,9 +252,9 @@ impl SyncClient {
         let repaired = self.apply_repairs(cx, repairs);
         if repaired > 0 {
             let ops = cx.store.unsynced_ops();
-            self.push_outbox(cx, ops)?;
+            pushed += self.push_outbox(cx, ops)?;
         }
-        if !self.legacy_done {
+        if run_legacy && !self.legacy_done && cx.api.can_write() {
             self.legacy_done = true;
             match migrate_legacy(cx) {
                 Ok(result) => self.legacy = Some(result),
@@ -244,7 +266,7 @@ impl SyncClient {
         }
         self.first_cycle_done = true;
         Ok(SyncResult {
-            pushed: unsynced.len(),
+            pushed,
             pulled,
             cursor: self.cursor,
             deferred: self.deferred.len(),
@@ -253,7 +275,7 @@ impl SyncClient {
     }
 
     fn apply_repairs(&self, cx: &mut SyncContext<'_>, repairs: Vec<Repair>) -> usize {
-        if repairs.is_empty() || !cx.keyring.has_keys() {
+        if repairs.is_empty() || !cx.keyring.has_keys() || !cx.api.can_write() {
             return 0;
         }
         let confirmed = confirm_repairs(cx.store, cx.keyring, cx.user_id, repairs);
@@ -322,20 +344,20 @@ impl SyncClient {
             };
             let Page {
                 operations,
+                raw_count,
                 cursor: next,
                 repairs,
                 aside,
                 ..
             } = page;
             apply_aside(cx.store, aside);
-            let count = operations.len();
             ops.extend(operations);
             self.cycle_repairs.extend(repairs);
             let advanced = next != cursor;
             if advanced {
                 cursor = next;
             }
-            if count == 0 || !advanced {
+            if raw_count == 0 || !advanced {
                 break;
             }
         }
@@ -385,12 +407,16 @@ impl SyncClient {
         Ok(None)
     }
 
-    fn push_outbox(&mut self, cx: &mut SyncContext<'_>, mut ops: Vec<Operation>) -> Result<()> {
+    fn push_outbox(&mut self, cx: &mut SyncContext<'_>, mut ops: Vec<Operation>) -> Result<usize> {
         self.deferred.clear();
+        let mut pushed = 0;
         let mut retried = false;
         loop {
             match self.push_batches(cx, &ops) {
-                Ok(()) => break,
+                Ok(n) => {
+                    pushed += n;
+                    break;
+                }
                 Err(e) if is_clock_skew(&e) => {
                     let server_time = match &e {
                         Error::Api { data: Some(d), .. } => {
@@ -399,11 +425,11 @@ impl SyncClient {
                         _ => None,
                     };
                     let Some(server_time) = server_time else {
-                        return Ok(());
+                        return Err(e);
                     };
                     self.clock_skew = Some(cx.store.align_clock(server_time));
                     if retried || cx.store.restamp_ahead(server_time) == 0 {
-                        return Ok(());
+                        return Err(e);
                     }
                     retried = true;
                     ops = cx
@@ -419,28 +445,30 @@ impl SyncClient {
         if !ops.is_empty() {
             self.clock_skew = None;
         }
-        Ok(())
+        Ok(pushed)
     }
 
-    fn push_batches(&mut self, cx: &mut SyncContext<'_>, ops: &[Operation]) -> Result<()> {
+    fn push_batches(&mut self, cx: &mut SyncContext<'_>, ops: &[Operation]) -> Result<usize> {
         let mut batch: Vec<Operation> = Vec::new();
         let mut bytes = 0;
+        let mut pushed = 0;
         for op in ops {
             let size = estimate_wire_bytes(op);
             if !batch.is_empty() && (batch.len() >= MAX_PUSH_OPS || bytes + size > MAX_PUSH_BYTES) {
-                self.push_batch(cx, &std::mem::take(&mut batch))?;
+                pushed += self.push_batch(cx, &std::mem::take(&mut batch))?;
                 bytes = 0;
             }
             batch.push(op.clone());
             bytes += size;
         }
-        self.push_batch(cx, &batch)
+        pushed += self.push_batch(cx, &batch)?;
+        Ok(pushed)
     }
 
     /// A permanent refusal or a 413 bisects the batch to isolate the op, which is taken back.
-    fn push_batch(&mut self, cx: &mut SyncContext<'_>, ops: &[Operation]) -> Result<()> {
+    fn push_batch(&mut self, cx: &mut SyncContext<'_>, ops: &[Operation]) -> Result<usize> {
         if ops.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         match cx.api.sync_push(cx.store, cx.keyring, ops) {
             Ok(res) => {
@@ -450,13 +478,14 @@ impl SyncClient {
                     .map(|o| o.id)
                     .filter(|id| !res.deferred.contains(id))
                     .collect();
+                let count = done.len();
                 cx.store.mark_synced(&done);
                 if let Some(from) = res.from {
                     if self.cursor >= from && res.cursor > self.cursor {
                         self.cursor = res.cursor;
                     }
                 }
-                Ok(())
+                Ok(count)
             }
             Err(e) => {
                 let too_large = e.status() == Some(413);
@@ -469,11 +498,12 @@ impl SyncClient {
                         op: ops[0].clone(),
                         error: e.to_string(),
                     });
-                    return Ok(());
+                    return Ok(0);
                 }
                 let mid = ops.len() / 2;
-                self.push_batch(cx, &ops[..mid])?;
-                self.push_batch(cx, &ops[mid..])
+                let left = self.push_batch(cx, &ops[..mid])?;
+                let right = self.push_batch(cx, &ops[mid..])?;
+                Ok(left + right)
             }
         }
     }
@@ -521,8 +551,20 @@ pub fn migrate_legacy(cx: &mut SyncContext<'_>) -> Result<LegacyMigration> {
             }
         }
         let mut waiting: Vec<Uuid> = Vec::new();
-        for chunk in ops.chunks(MAX_PUSH_OPS) {
-            waiting.extend(cx.api.sync_push(cx.store, cx.keyring, chunk)?.deferred);
+        let mut batch: Vec<Operation> = Vec::new();
+        let mut bytes = 0;
+        for op in ops {
+            let size = estimate_wire_bytes(&op);
+            if !batch.is_empty() && (batch.len() >= MAX_PUSH_OPS || bytes + size > MAX_PUSH_BYTES) {
+                waiting.extend(cx.api.sync_push(cx.store, cx.keyring, &batch)?.deferred);
+                batch.clear();
+                bytes = 0;
+            }
+            batch.push(op);
+            bytes += size;
+        }
+        if !batch.is_empty() {
+            waiting.extend(cx.api.sync_push(cx.store, cx.keyring, &batch)?.deferred);
         }
         for (entity, id, op_ids) in pushed {
             // An op waiting for its project's key went nowhere: keep the original.

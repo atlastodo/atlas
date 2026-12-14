@@ -346,6 +346,26 @@ pub fn scope_rule_of(kind: &str) -> Option<ScopeRule> {
     table().get(kind).and_then(|k| k.scope.clone())
 }
 
+/// Whether `kind` can only ever live in the personal scope (never sealed under a project key).
+/// False for an unregistered shareable app's non-preference kinds so a read-only client without an
+/// app definition does not drop shared content it cannot classify.
+pub fn is_personal_only(kind: &str) -> bool {
+    if kind == "preference" {
+        return true;
+    }
+    let state = STATE.read().expect("app registry");
+    let Some(k) = state.table.get(kind) else {
+        return false;
+    };
+    if k.scope.is_some() {
+        return false;
+    }
+    let has_projects = Registry::bundled()
+        .app(&k.app)
+        .is_some_and(|m| m.wire_kinds.contains_key(&format!("{}.project", k.app)));
+    !has_projects || state.definitions.iter().any(|d| d.app == k.app)
+}
+
 /// The field naming the writer of a `kind` entity, if it has one.
 pub fn actor_field_of(kind: &str) -> Option<String> {
     table().get(kind).and_then(|k| k.actor_field.clone())

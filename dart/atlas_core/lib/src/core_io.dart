@@ -31,8 +31,10 @@ final _free = _lib.lookupFunction<_FreeC, _Free>('atlas_bridge_free');
 Future<void> ready() async {}
 
 String call(String method, String args) {
-  final m = method.toNativeUtf8(), a = args.toNativeUtf8();
+  final m = method.toNativeUtf8();
+  Pointer<Utf8>? a;
   try {
+    a = args.toNativeUtf8();
     final out = _call(m, a);
     try {
       return out.toDartString();
@@ -41,7 +43,7 @@ String call(String method, String args) {
     }
   } finally {
     malloc.free(m);
-    malloc.free(a);
+    if (a != null) malloc.free(a);
   }
 }
 

@@ -10,15 +10,22 @@ pub unsafe extern "C" fn atlas_bridge_call(
     method: *const c_char,
     args: *const c_char,
 ) -> *mut c_char {
-    let read = |p: *const c_char| {
+    let read = |p: *const c_char, name: &str| -> Result<&str, String> {
         if p.is_null() {
-            String::new()
+            Ok("")
         } else {
-            CStr::from_ptr(p).to_string_lossy().into_owned()
+            CStr::from_ptr(p)
+                .to_str()
+                .map_err(|_| format!("{name} is not valid UTF-8"))
         }
     };
-    let out = std::panic::catch_unwind(|| crate::call(&read(method), &read(args)))
-        .unwrap_or_else(|_| r#"{"err":{"code":"panic","message":"the core panicked"}}"#.to_owned());
+    let out = std::panic::catch_unwind(|| match (read(method, "method"), read(args, "args")) {
+        (Ok(m), Ok(a)) => crate::call(m, a),
+        (Err(msg), _) | (_, Err(msg)) => {
+            serde_json::json!({ "err": { "code": "bad_args", "message": msg } }).to_string()
+        }
+    })
+    .unwrap_or_else(|_| r#"{"err":{"code":"panic","message":"the core panicked"}}"#.to_owned());
     CString::new(out)
         .unwrap_or_else(|_| {
             CString::new(r#"{"err":{"code":"nul","message":"NUL in result"}}"#).unwrap()

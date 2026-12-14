@@ -27,13 +27,16 @@ class AtlasError implements Exception {
 }
 
 class TokenSession {
-  TokenSession._(this.api, this.store, this.engine, this.keyring, this.userId);
+  TokenSession._(this.api, this.store, this.engine, this.keyring, this.userId, {required this.canWrite});
 
   final AtlasApi api;
   final MemoryStore store;
   final SyncEngine engine;
   final Keyring keyring;
   final String userId;
+
+  /// Whether the API token allows writes; read-only tokens skip trust writes during [connect].
+  final bool canWrite;
 
   /// Opens a session on [serverUrl] (an `/api` suffix is fine too) with [token], an `atlas_pat_…`
   /// token from Settings → API tokens, and pulls the account. Throws [InvalidApiToken] for a
@@ -50,52 +53,61 @@ class TokenSession {
       // Token sessions have no refresh token: an expired one is opened again.
       reauthenticate: () async => (await api.openApiTokenSession(parts.id, auth))['access_token'] as String,
     );
-    final session = await api.openApiTokenSession(parts.id, auth);
-    api.setTokens(session['access_token'] as String, null);
-    final userId = session['user_id'] as String;
-    final keys = await unwrapApiTokenKeys(parts, userId, session);
-    final publicKey = session['public_key'] as String?;
-    Uint8List? signingKey;
-    final wrappedSigning = session['encrypted_signing_key'], signingPublic = session['signing_public_key'];
-    if (wrappedSigning is Map && signingPublic is String) {
-      try {
-        signingKey = await unwrapSigningKey(wrappedSigning, keys.dek, signingPublic);
-      } catch (_) {
-        // Only needed to rotate or deliver project keys, which a token session never does.
+    try {
+      final session = await api.openApiTokenSession(parts.id, auth);
+      api.setTokens(session['access_token'] as String, null);
+      final userId = session['user_id'] as String;
+      final canWrite = session['write'] != false;
+      final keys = await unwrapApiTokenKeys(parts, userId, session);
+      final publicKey = session['public_key'] as String?;
+      Uint8List? signingKey;
+      final wrappedSigning = session['encrypted_signing_key'], signingPublic = session['signing_public_key'];
+      if (wrappedSigning is Map && signingPublic is String) {
+        try {
+          signingKey = await unwrapSigningKey(wrappedSigning, keys.dek, signingPublic);
+        } catch (_) {
+          // Only needed to rotate or deliver project keys, which a token session never does.
+        }
       }
+      final account = AccountSession(
+        server: baseUrl,
+        userId: userId,
+        email: '',
+        displayName: '',
+        // The token id is this client's device: its HLC node and its session's device id.
+        deviceId: parts.id,
+        accessToken: session['access_token'] as String,
+        refreshToken: '',
+        dek: keys.dek,
+        privateKey: keys.privateKey,
+        publicKey: publicKey,
+        signingKey: signingKey,
+      );
+      final keyring = account.keyring();
+      final store = MemoryStore();
+      final engine = SyncEngine(
+        host: store,
+        api: api,
+        keyring: keyring,
+        state: SyncState(userId: userId, node: parts.id),
+      );
+      final sharing = SharingService(api: api, engine: engine, session: account, readOnly: !canWrite);
+      engine.hydrateKeys = () async {
+        final added = await sharing.hydrate();
+        if (canWrite) sharing.recordBaseline();
+        return added;
+      };
+      final s = TokenSession._(api, store, engine, keyring, userId, canWrite: canWrite);
+      await s.syncOrThrow();
+      return s;
+    } catch (_) {
+      if (client == null) api.close();
+      rethrow;
     }
-    final account = AccountSession(
-      server: baseUrl,
-      userId: userId,
-      email: '',
-      displayName: '',
-      // The token id is this client's device: its HLC node and its session's device id.
-      deviceId: parts.id,
-      accessToken: session['access_token'] as String,
-      refreshToken: '',
-      dek: keys.dek,
-      privateKey: keys.privateKey,
-      publicKey: publicKey,
-      signingKey: signingKey,
-    );
-    final keyring = account.keyring();
-    final store = MemoryStore();
-    final engine = SyncEngine(
-      host: store,
-      api: api,
-      keyring: keyring,
-      state: SyncState(userId: userId, node: parts.id),
-    );
-    final sharing = SharingService(api: api, engine: engine, session: account);
-    engine.hydrateKeys = () async {
-      final added = await sharing.hydrate();
-      sharing.recordBaseline();
-      return added;
-    };
-    final s = TokenSession._(api, store, engine, keyring, userId);
-    await s.syncOrThrow();
-    return s;
   }
+
+  /// Closes the underlying HTTP client.
+  void close() => api.close();
 
   /// One sync round; throws [AtlasError] when it did not complete.
   Future<void> syncOrThrow() async {

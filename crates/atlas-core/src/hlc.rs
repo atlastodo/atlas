@@ -149,6 +149,11 @@ impl Hlc {
                 node: Uuid::from_u128(n),
                 ..*self
             },
+            None if self.counter >= MAX_COUNTER => Hlc {
+                wall_ms: self.wall_ms.saturating_add(1),
+                counter: 0,
+                node: Uuid::nil(),
+            },
             None => Hlc {
                 wall_ms: self.wall_ms,
                 counter: self.counter + 1,
@@ -185,6 +190,24 @@ mod tests {
                 node: Uuid::nil()
             }
         );
+        // Carrying past MAX_COUNTER or u32::MAX advances wall_ms and resets counter to 0.
+        for counter in [MAX_COUNTER, u32::MAX] {
+            let at_limit = Hlc {
+                wall_ms: 5,
+                counter,
+                node: Uuid::max(),
+            };
+            let carried = at_limit.successor();
+            assert!(carried > at_limit);
+            assert_eq!(
+                carried,
+                Hlc {
+                    wall_ms: 6,
+                    counter: 0,
+                    node: Uuid::nil()
+                }
+            );
+        }
     }
 
     #[test]

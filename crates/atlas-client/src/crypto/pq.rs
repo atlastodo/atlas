@@ -7,6 +7,7 @@ use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, SigningK
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x_wing::{Decapsulate, Decapsulator, KeyExport};
+use zeroize::Zeroize;
 
 use super::{
     decrypt_aes_gcm, encrypt_aes_gcm_with_iv, from_hex, hkdf32, random_bytes, CryptoError,
@@ -92,8 +93,8 @@ impl PqIdentity {
 
 impl Drop for PqIdentity {
     fn drop(&mut self) {
-        self.kem_seed = [0; 32];
-        self.signing_seed = [0; 32];
+        self.kem_seed.zeroize();
+        self.signing_seed.zeroize();
     }
 }
 

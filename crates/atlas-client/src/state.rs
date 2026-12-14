@@ -27,6 +27,9 @@ pub struct CachedState {
     /// Values no key opened yet (sync protocol 7), kept for a later run that holds the key.
     #[serde(default)]
     pub sealed: Vec<crate::store::SealedPending>,
+    /// Deletes of entities whose kind was not known yet, kept until the entity arrives.
+    #[serde(default)]
+    pub pending_tombstones: Vec<crate::store::PendingTombstone>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,8 +103,10 @@ pub fn save(
     })
     .expect("JSON");
     let target = state_path(dir, parts, app);
-    let tmp = target.with_extension(format!("state.{}.tmp", std::process::id()));
-    {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_extension(format!("state.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -113,6 +118,15 @@ pub fn save(
         let mut f = options.open(&tmp)?;
         f.write_all(&sealed)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, &target)
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }

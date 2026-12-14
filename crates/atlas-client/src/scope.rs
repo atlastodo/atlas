@@ -13,8 +13,9 @@ use crate::crypto::{
     FieldLocation, KeyScope, Keyring, DEK_KEY_ID,
 };
 use crate::error::{Error, Result};
-use crate::store::{op_entity_id, Opened, Store};
-use crate::trust::KEY_TRUST_ID;
+use crate::store::{op_entity_id, Opened, SealedOutcome, Store};
+use crate::trust::KEY_TRUST_UUID;
+use crate::wire::{open_sealed_checked, SealOpen};
 
 /// An entity's scope as far as this client knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,9 +64,18 @@ pub fn resolve_scope(store: &Store, entity: &str, id: &str, batch: Option<&Batch
         let from_batch = batch
             .and_then(|b| b.links.get(eid))
             .and_then(|f| f.get(field));
-        let v = match from_batch {
-            Some((v, _)) => Some(v),
-            None => store.raw_field(kind, eid, field),
+        let from_store = store.raw_field_with_ts(kind, eid, field);
+        let v = match (from_batch, from_store) {
+            (Some((bv, bts)), Some((sv, sts))) => {
+                if *bts >= sts {
+                    Some(bv)
+                } else {
+                    Some(sv)
+                }
+            }
+            (Some((bv, _)), None) => Some(bv),
+            (None, Some((sv, _))) => Some(sv),
+            (None, None) => None,
         };
         v.and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -221,7 +231,8 @@ pub struct OpenOptions {
 pub fn open_options_for(entity: &str, id: &str, personal_v1: bool) -> OpenOptions {
     OpenOptions {
         personal_v1: Some(personal_v1),
-        v2_only: *entity == EntityKind::Preference && id == KEY_TRUST_ID,
+        v2_only: *entity == EntityKind::Preference
+            && uuid::Uuid::parse_str(id).ok() == Some(KEY_TRUST_UUID),
         adopt_personal_v1: false,
     }
 }
@@ -303,7 +314,7 @@ pub fn open_field_value(
             });
         }
     }
-    if opts.adopt_personal_v1 {
+    if opts.adopt_personal_v1 && opts.personal_v1 != Some(false) {
         if let Some(scope @ KeyScope::Project(_)) = expected {
             if let Ok(value) = decrypt_json(keyring.dek(), &payload) {
                 return Some(Opened {
@@ -361,8 +372,22 @@ pub struct Repair {
     pub version: Option<u8>,
 }
 
-fn may_repair_project(store: &Store, user_id: Option<&str>, r: &Repair) -> bool {
-    let rows = active_members(store, &r.entity_id);
+fn may_repair(store: &Store, user_id: Option<&str>, r: &Repair) -> bool {
+    if let Some(actor) = crate::apps::actor_field_of(&r.entity) {
+        if store
+            .raw_field(&r.entity, &r.entity_id, &actor)
+            .and_then(Value::as_str)
+            .is_some_and(|w| Some(w) != user_id)
+        {
+            return false;
+        }
+    }
+    let project_id = match resolve_scope(store, &r.entity, &r.entity_id, None) {
+        Scope::Unknown => return false,
+        Scope::Personal => return true,
+        Scope::Project(p) => p,
+    };
+    let rows = active_members(store, &project_id);
     if rows.is_empty() {
         return true;
     }
@@ -373,10 +398,17 @@ fn may_repair_project(store: &Store, user_id: Option<&str>, r: &Repair) -> bool 
         return false;
     };
     let role = str_field(mine, "role");
-    if r.field == "deleted_at" || r.field == "archived_at" {
-        return role == Some("owner");
+    if r.entity == EntityKind::Project.as_str() {
+        if r.field == "deleted_at" || r.field == "archived_at" {
+            return role == Some("owner");
+        }
+        return role == Some("owner") || role == Some("editor");
     }
-    role == Some("owner") || role == Some("editor")
+    if crate::apps::access_of(&r.entity) == atlas_core::Access::Contribute {
+        matches!(role, Some("owner" | "editor" | "commenter"))
+    } else {
+        matches!(role, Some("owner" | "editor"))
+    }
 }
 
 /// Keep the repairs that stay within their scope; a value under a retired key is history.
@@ -417,7 +449,7 @@ pub fn confirm_repairs(
                     }
                 }
             }
-            r.entity != EntityKind::Project.as_str() || may_repair_project(store, user_id, r)
+            may_repair(store, user_id, r)
         })
         .collect()
 }
@@ -453,6 +485,17 @@ pub fn revive_locked_values(
     user_id: Option<&str>,
     personal_v1: bool,
 ) -> (usize, usize) {
+    revive_locked_values_with(store, keyring, user_id, personal_v1, true)
+}
+
+/// As [`revive_locked_values`], skipping repair writes when `can_write` is `false` (read-only token).
+pub fn revive_locked_values_with(
+    store: &mut Store,
+    keyring: &Keyring,
+    user_id: Option<&str>,
+    personal_v1: bool,
+    can_write: bool,
+) -> (usize, usize) {
     if !keyring.has_keys() {
         return (0, 0);
     }
@@ -465,7 +508,7 @@ pub fn revive_locked_values(
             expected_key_scope(keyring, &resolve_scope(store, entity, id, None), &shared);
         let mut opts = open_options_for(entity, id, personal_v1);
         opts.adopt_personal_v1 =
-            matches!(&expected, Some(KeyScope::Project(p)) if sole.contains(p));
+            personal_v1 && matches!(&expected, Some(KeyScope::Project(p)) if sole.contains(p));
         open_field_value(
             keyring,
             envelope,
@@ -479,28 +522,35 @@ pub fn revive_locked_values(
         )
     });
     // Values that arrived sealed (protocol 7) open with the keys of the scope they arrived in.
-    let sealed = store.revive_sealed(|pending| {
-        let opened = crate::wire::open_sealed(
+    let sealed = store.revive_sealed_checked(|pending| {
+        let opened = match open_sealed_checked(
             keyring,
             &pending.wire,
             &pending.entity_id,
             &pending.field,
             pending.scope.as_deref(),
             &pending.envelope,
-        )?;
+        ) {
+            SealOpen::Opened(o) => o,
+            SealOpen::Locked => return SealedOutcome::Keep,
+            SealOpen::Dropped => return SealedOutcome::Drop,
+        };
         // As on decode: an entry naming someone other than its pusher as its writer is forged.
         if crate::apps::actor_field_of(&opened.kind).as_deref() == Some(opened.field.as_str())
             && (pending.pushed_by.is_none()
                 || opened.value.as_str() != pending.pushed_by.as_deref())
         {
-            return None;
+            return SealedOutcome::Drop;
         }
         if crate::apps::forged_access(&opened.kind, pending.access) {
-            return None;
+            return SealedOutcome::Drop;
         }
-        Some(opened)
+        SealedOutcome::Opened(opened)
     });
     let count = revived.len() + sealed.len();
+    if !can_write {
+        return (count, 0);
+    }
     let sealed_repairs = sealed.into_iter().map(|(opened, entity_id, ts)| Repair {
         entity: opened.kind,
         entity_id,
@@ -529,4 +579,150 @@ pub fn revive_locked_values(
         .collect();
     let confirmed = confirm_repairs(store, keyring, user_id, repairs);
     (count, apply_repairs(store, &confirmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::encrypt_json;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn post_migration_blocks_personal_v1_adopt_in_project_scope() {
+        crate::testing::register_test_app();
+        let dek = [1u8; 32];
+        let pek = [2u8; 32];
+        let mut keyring = Keyring::new(dek, [3u8; 32], None);
+        let project = Uuid::new_v4().to_string();
+        keyring.set_project_key(&project, pek);
+        let payload = encrypt_json(&dek, &json!("transplanted")).unwrap();
+        let env = json!({"__enc": 1, "iv": payload.iv, "ct": payload.ct});
+        let task_id = Uuid::new_v4().to_string();
+        let at = FieldLocation {
+            entity: "task",
+            entity_id: &task_id,
+            field: "title",
+        };
+        let scope = KeyScope::Project(project.clone());
+        let opts = OpenOptions {
+            personal_v1: Some(false),
+            v2_only: false,
+            adopt_personal_v1: true,
+        };
+        assert!(open_field_value(&keyring, &env, at, Some(&scope), opts).is_none());
+
+        // In revive_locked_values on a sole-owned project, personal_v1 = false must not open it.
+        let mut store = Store::new(Uuid::nil());
+        let member = Uuid::new_v4().to_string();
+        for (f, v) in [
+            ("project_id", json!(project)),
+            ("user_id", json!("me")),
+            ("role", json!("owner")),
+            ("state", json!("active")),
+        ] {
+            store.set(EntityKind::ProjectMember, &member, f, v);
+        }
+        store.set(EntityKind::Task, &task_id, "project_id", json!(project));
+        store.set(EntityKind::Task, &task_id, "title", env.clone());
+        assert_eq!(
+            revive_locked_values(&mut store, &keyring, Some("me"), false).0,
+            0
+        );
+        assert_eq!(store.get(EntityKind::Task, &task_id).unwrap()["title"], env);
+    }
+
+    #[test]
+    fn resolve_scope_prefers_newer_store_hlc_over_stale_batch_link() {
+        crate::testing::register_test_app();
+        let mut store = Store::new(Uuid::nil());
+        let task = Uuid::new_v4();
+        let p_old = Uuid::new_v4().to_string();
+        let p_new = Uuid::new_v4().to_string();
+        store.apply_remote(&Operation::set(
+            EntityKind::Task,
+            task,
+            "project_id",
+            json!(p_new),
+            Hlc {
+                wall_ms: 20,
+                counter: 0,
+                node: Uuid::nil(),
+            },
+        ));
+        let stale_op = Operation::set(
+            EntityKind::Task,
+            task,
+            "project_id",
+            json!(p_old),
+            Hlc {
+                wall_ms: 10,
+                counter: 0,
+                node: Uuid::nil(),
+            },
+        );
+        let batch = batch_links_of(&[stale_op]);
+        assert_eq!(
+            resolve_scope(&store, "task", &task.to_string(), Some(&batch)),
+            Scope::Project(p_new)
+        );
+    }
+
+    #[test]
+    fn confirm_repairs_checks_member_roles() {
+        crate::testing::register_test_app();
+        let mut keyring = Keyring::new([1u8; 32], [2u8; 32], None);
+        let project = Uuid::new_v4().to_string();
+        let _kid = keyring.set_project_key(&project, [3u8; 32]);
+        let mut store = Store::new(Uuid::nil());
+        let member = Uuid::new_v4().to_string();
+        for (f, v) in [
+            ("project_id", json!(project)),
+            ("user_id", json!("u1")),
+            ("role", json!("commenter")),
+            ("state", json!("active")),
+        ] {
+            store.set(EntityKind::ProjectMember, &member, f, v);
+        }
+        let task_id = Uuid::new_v4().to_string();
+        let comment_id = Uuid::new_v4().to_string();
+        store.set(EntityKind::Task, &task_id, "project_id", json!(project));
+        store.set(EntityKind::Comment, &comment_id, "task_id", json!(task_id));
+        let repair = |entity: &str, id: &str, field: &str| Repair {
+            entity: entity.to_owned(),
+            entity_id: id.to_owned(),
+            field: field.to_owned(),
+            ts: Hlc::zero(Uuid::nil()),
+            value: json!("v"),
+            reason: RepairReason::Key,
+            key_id: Some("old".into()),
+            scope: Some(KeyScope::Project(project.clone())),
+            version: Some(1),
+        };
+        let confirmed = confirm_repairs(
+            &store,
+            &keyring,
+            Some("u1"),
+            vec![
+                repair("task", &task_id, "title"),
+                repair("comment", &comment_id, "body"),
+            ],
+        );
+        // Commenter may repair comment (Contribute) but not task (Edit).
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].entity, "comment");
+
+        // Viewer may repair neither.
+        store.set(EntityKind::ProjectMember, &member, "role", json!("viewer"));
+        let confirmed = confirm_repairs(
+            &store,
+            &keyring,
+            Some("u1"),
+            vec![
+                repair("task", &task_id, "title"),
+                repair("comment", &comment_id, "body"),
+            ],
+        );
+        assert!(confirmed.is_empty());
+    }
 }

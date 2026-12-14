@@ -28,22 +28,44 @@ const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const LEGACY_IV_LENGTH: usize = 12;
 
 /// The sealed size of `plain_size` bytes.
-pub fn sealed_blob_size(plain_size: usize, chunk_size: usize) -> usize {
+pub fn sealed_blob_size(plain_size: usize, chunk_size: usize) -> CryptoResult<usize> {
+    if !(1..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(CryptoError::new(format!(
+            "chunk size {chunk_size} is out of range"
+        )));
+    }
     let chunks = plain_size.div_ceil(chunk_size).max(1);
-    BLOB_HEADER_LENGTH + plain_size + chunks * BLOB_TAG_LENGTH
+    let overhead = chunks
+        .checked_mul(BLOB_TAG_LENGTH)
+        .and_then(|t| t.checked_add(BLOB_HEADER_LENGTH))
+        .ok_or_else(|| CryptoError::new("blob size overflow"))?;
+    plain_size
+        .checked_add(overhead)
+        .ok_or_else(|| CryptoError::new("blob size overflow"))
 }
 
 /// The largest plaintext whose sealed blob fits in `blob_size`.
-pub fn max_plain_size(blob_size: usize, chunk_size: usize) -> usize {
+pub fn max_plain_size(blob_size: usize, chunk_size: usize) -> CryptoResult<usize> {
+    if !(1..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(CryptoError::new(format!(
+            "chunk size {chunk_size} is out of range"
+        )));
+    }
     let Some(room) = blob_size.checked_sub(BLOB_HEADER_LENGTH) else {
-        return 0;
+        return Ok(0);
     };
     if room < BLOB_TAG_LENGTH {
-        return 0;
+        return Ok(0);
     }
-    let full = room / (chunk_size + BLOB_TAG_LENGTH);
-    let rest = room - full * (chunk_size + BLOB_TAG_LENGTH);
-    full * chunk_size + rest.saturating_sub(BLOB_TAG_LENGTH).min(chunk_size)
+    let stride = chunk_size + BLOB_TAG_LENGTH;
+    let full = room / stride;
+    let rest = room - full * stride;
+    let full_plain = full
+        .checked_mul(chunk_size)
+        .ok_or_else(|| CryptoError::new("blob size overflow"))?;
+    full_plain
+        .checked_add(rest.saturating_sub(BLOB_TAG_LENGTH).min(chunk_size))
+        .ok_or_else(|| CryptoError::new("blob size overflow"))
 }
 
 fn nonce(prefix: &[u8], index: u32) -> [u8; 12] {
@@ -110,6 +132,7 @@ pub fn seal_blob_chunk(
     chunk: &[u8],
     last: bool,
 ) -> CryptoResult<Vec<u8>> {
+    parse_blob_header(header)?;
     cipher(aek)?
         .encrypt(
             &Nonce::from(nonce(&header[13..], index)),
@@ -129,6 +152,7 @@ pub fn open_blob_chunk(
     sealed: &[u8],
     last: bool,
 ) -> CryptoResult<Vec<u8>> {
+    parse_blob_header(header)?;
     let c = cipher(aek)?;
     if sealed.len() < BLOB_TAG_LENGTH {
         return Err(integrity(format!("blob chunk {index} is too short")));
@@ -166,7 +190,7 @@ pub fn seal_blob_with(
     chunk_size: usize,
 ) -> CryptoResult<Vec<u8>> {
     let header = blob_header(chunk_size, nonce_prefix)?;
-    let mut out = Vec::with_capacity(sealed_blob_size(plain.len(), chunk_size));
+    let mut out = Vec::with_capacity(sealed_blob_size(plain.len(), chunk_size)?);
     out.extend_from_slice(&header);
     let mut at = 0;
     let mut i: u32 = 0;

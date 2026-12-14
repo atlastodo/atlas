@@ -90,6 +90,38 @@ impl Args {
             .as_u64()
             .ok_or_else(|| bad_args(format!("\"{k}\" is not a whole number")))
     }
+    fn opt_u8(&self, k: &str) -> Result<Option<u8>, CallError> {
+        match self.opt(k) {
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| bad_args(format!("\"{k}\" is not a whole number")))?;
+                Ok(Some(u8::try_from(n).map_err(|_| {
+                    bad_args(format!("\"{k}\" is out of range"))
+                })?))
+            }
+            None => Ok(None),
+        }
+    }
+    fn u32(&self, k: &str) -> Result<u32, CallError> {
+        u32::try_from(self.u(k)?).map_err(|_| bad_args(format!("\"{k}\" is out of range")))
+    }
+    fn usize(&self, k: &str) -> Result<usize, CallError> {
+        usize::try_from(self.u(k)?).map_err(|_| bad_args(format!("\"{k}\" is out of range")))
+    }
+    fn opt_usize(&self, k: &str) -> Result<Option<usize>, CallError> {
+        match self.opt(k) {
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| bad_args(format!("\"{k}\" is not a whole number")))?;
+                Ok(Some(usize::try_from(n).map_err(|_| {
+                    bad_args(format!("\"{k}\" is out of range"))
+                })?))
+            }
+            None => Ok(None),
+        }
+    }
     fn bytes(&self, k: &str) -> Result<Vec<u8>, CallError> {
         from_base64(self.s(k)?).map_err(|_| bad_args(format!("\"{k}\" is not base64")))
     }
@@ -205,8 +237,8 @@ fn kdf_of(v: &Value) -> Result<PasswordKdf, CallError> {
     let n = |k: &str| {
         p.get(k)
             .and_then(Value::as_u64)
-            .filter(|&n| n >= 1 && n <= u32::MAX as u64)
-            .map(|n| n as u32)
+            .filter(|&n| n >= 1)
+            .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| bad_args(format!("kdf_params.{k} is not a positive integer")))
     };
     match v.get("kdf_version").and_then(Value::as_u64) {
@@ -347,11 +379,15 @@ fn dispatch(method: &str, a: &Args) -> R {
         "isEncryptedEnvelope" => is_encrypted_envelope(a.v("value")?).into(),
 
         // ─── Field envelopes ────────────────────────────────────────────────────────────
-        "paddedLength" => (match a.opt("min").and_then(Value::as_u64) {
-            Some(min) => padded_length_from(a.u("n")? as usize, min as usize),
-            None => padded_length(a.u("n")? as usize),
-        } as u64)
-            .into(),
+        "paddedLength" => {
+            let len = match a.opt_usize("min")? {
+                Some(min) => padded_length_from(a.usize("n")?, min)?,
+                None => padded_length(a.usize("n")?)?,
+            };
+            u64::try_from(len)
+                .map_err(|_| bad_args("padded length overflow"))?
+                .into()
+        }
         "encryptField" => {
             let at = FieldLocation {
                 entity: a.s("entity")?,
@@ -521,7 +557,7 @@ fn dispatch(method: &str, a: &Args) -> R {
         )?),
         "deliveryMessage" => {
             let sealed = AnySealed::parse(a.v("sealed")?)?;
-            let version = a.opt("version").and_then(Value::as_u64).unwrap_or(1) as u8;
+            let version = a.opt_u8("version")?.unwrap_or(1);
             b64(delivery_message_v(&delivery(a, &sealed)?, version)?)
         }
         "signDelivery" => {
@@ -614,10 +650,10 @@ fn dispatch(method: &str, a: &Args) -> R {
         "argon2id" => b64(argon2id(
             &a.bytes("password")?,
             &a.bytes("salt")?,
-            a.u("memoryKib")? as u32,
-            a.u("iterations")? as u32,
-            a.u("parallelism")? as u32,
-            a.u("length")? as usize,
+            a.u32("memoryKib")?,
+            a.u32("iterations")?,
+            a.u32("parallelism")?,
+            a.usize("length")?,
         )?),
 
         // ─── Recovery phrase and root key ───────────────────────────────────────────────
@@ -782,7 +818,7 @@ fn dispatch(method: &str, a: &Args) -> R {
             a.s("attachmentId")?,
         )?),
         "sealBlob" => {
-            let chunk = a.opt("chunkSize").and_then(Value::as_u64);
+            let chunk = a.opt_usize("chunkSize")?;
             let prefix = a.opt_bytes("noncePrefix")?;
             let sealed = match (prefix, chunk) {
                 (None, None) => seal_blob(&a.bytes("aek")?, &a.bytes("data")?)?,
@@ -795,30 +831,30 @@ fn dispatch(method: &str, a: &Args) -> R {
                             .map_err(|_| bad_args("the nonce prefix must be 8 bytes"))?,
                         None => random_bytes(),
                     },
-                    c.map_or(BLOB_CHUNK_SIZE, |c| c as usize),
+                    c.unwrap_or(BLOB_CHUNK_SIZE),
                 )?,
             };
             b64(sealed)
         }
         // The chunk-level steps of a streamed blob; the host frames the stream.
         "blobHeader" => b64(blob_header(
-            a.opt("chunkSize")
-                .and_then(Value::as_u64)
-                .map_or(BLOB_CHUNK_SIZE, |c| c as usize),
+            a.opt_usize("chunkSize")?.unwrap_or(BLOB_CHUNK_SIZE),
             fixed(a, "noncePrefix")?.unwrap_or_else(random_bytes),
         )?),
-        "parseBlobHeader" => (parse_blob_header(&a.bytes("header")?)? as u64).into(),
+        "parseBlobHeader" => u64::try_from(parse_blob_header(&a.bytes("header")?)?)
+            .map_err(|_| bad_args("chunk size overflow"))?
+            .into(),
         "sealBlobChunk" => b64(seal_blob_chunk(
             &a.bytes("aek")?,
             &blob_header_arg(a)?,
-            a.u("index")? as u32,
+            a.u32("index")?,
             &a.bytes("chunk")?,
             a.opt("last").and_then(Value::as_bool) == Some(true),
         )?),
         "openBlobChunk" => b64(open_blob_chunk(
             &a.bytes("aek")?,
             &blob_header_arg(a)?,
-            a.u("index")? as u32,
+            a.u32("index")?,
             &a.bytes("sealed")?,
             a.opt("last").and_then(Value::as_bool) == Some(true),
         )?),
@@ -828,20 +864,18 @@ fn dispatch(method: &str, a: &Args) -> R {
             &a.bytes("blob")?,
             a.opt_s("expectedPlainSha"),
         )?),
-        "sealedBlobSize" => (sealed_blob_size(
-            a.u("plainSize")? as usize,
-            a.opt("chunkSize")
-                .and_then(Value::as_u64)
-                .map_or(BLOB_CHUNK_SIZE, |c| c as usize),
-        ) as u64)
-            .into(),
-        "maxPlainSize" => (max_plain_size(
-            a.u("blobSize")? as usize,
-            a.opt("chunkSize")
-                .and_then(Value::as_u64)
-                .map_or(BLOB_CHUNK_SIZE, |c| c as usize),
-        ) as u64)
-            .into(),
+        "sealedBlobSize" => u64::try_from(sealed_blob_size(
+            a.usize("plainSize")?,
+            a.opt_usize("chunkSize")?.unwrap_or(BLOB_CHUNK_SIZE),
+        )?)
+        .map_err(|_| bad_args("blob size overflow"))?
+        .into(),
+        "maxPlainSize" => u64::try_from(max_plain_size(
+            a.usize("blobSize")?,
+            a.opt_usize("chunkSize")?.unwrap_or(BLOB_CHUNK_SIZE),
+        )?)
+        .map_err(|_| bad_args("blob size overflow"))?
+        .into(),
 
         _ => {
             return Err(CallError {

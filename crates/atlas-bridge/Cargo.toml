@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 rust-version.workspace = true
 description = "Atlas's client core for the apps: one JSON call surface over atlas-client, as a C library (dart:ffi, JNI) and as WebAssembly."
 

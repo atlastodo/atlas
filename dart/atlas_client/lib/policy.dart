@@ -194,6 +194,7 @@ class FieldPolicy {
       }
     }
     for (final d in definitions) {
+      _definedApps.add(d.app);
       for (final e in d.kinds.entries) {
         final base = _table[e.key];
         final k = _table[e.key] = _Kind(
@@ -212,6 +213,7 @@ class FieldPolicy {
   }
 
   final _table = <String, _Kind>{};
+  final _definedApps = <String>{};
 
   static String? _definitionError(AppDefinition def, List<AppDefinition> all) {
     final server = bundledManifests.where((m) => m.app == def.app).firstOrNull;
@@ -308,6 +310,21 @@ class FieldPolicy {
   bool isLegacyWireKind(String name) {
     final spec = bundledManifests.where((m) => m.kinds.containsKey(name)).firstOrNull?.kinds[name];
     return spec != null && spec.wire != name;
+  }
+
+  /// Whether [name] is a current sealed wire kind (not legacy, not server-authored).
+  bool isSealedWireKind(String name) => name != 'project_member' && !isLegacyWireKind(name) && kindsOfWire(name).isNotEmpty;
+
+  /// Whether [kind] can only ever live in the personal scope (never sealed under a project key).
+  /// False for an unregistered shareable app's non-preference kinds so a client without an app
+  /// definition does not drop shared content it cannot classify.
+  bool isPersonalOnly(String kind) {
+    if (kind == 'preference') return true;
+    final k = _table[kind];
+    if (k == null || k.self || k.links != null) return false;
+    final hasProjects =
+        bundledManifests.where((m) => m.app == k.app).firstOrNull?.kinds.values.any((m) => m.wire == '${k.app}.project') ?? false;
+    return !hasProjects || _definedApps.contains(k.app);
   }
 
   List<String> kindsOfWire(String wire) => [

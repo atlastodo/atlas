@@ -430,7 +430,7 @@ fn envelope_vectors() {
     let f = fixture("envelope_vectors.json");
     for p in f["padding"].as_array().unwrap() {
         assert_eq!(
-            padded_length(p["n"].as_u64().unwrap() as usize) as u64,
+            padded_length(p["n"].as_u64().unwrap() as usize).unwrap() as u64,
             p["padded"].as_u64().unwrap()
         );
     }
@@ -536,7 +536,8 @@ fn field_v3_and_tag_vectors() {
     let f = fixture("envelope_vectors.json");
     for p in f["padding_v3"].as_array().unwrap() {
         assert_eq!(
-            padded_length_from(p["n"].as_u64().unwrap() as usize, FIELD_V3_MIN_PADDING) as u64,
+            padded_length_from(p["n"].as_u64().unwrap() as usize, FIELD_V3_MIN_PADDING).unwrap()
+                as u64,
             p["padded"].as_u64().unwrap()
         );
     }
@@ -784,8 +785,8 @@ fn blobs_open_only_whole_and_in_order() {
     for size in [0usize, 1, 99, 100, 250] {
         let plain: Vec<u8> = (0..size).map(|i| i as u8).collect();
         let sealed = seal_blob_with(&aek, &plain, [1; 8], 100).unwrap();
-        assert_eq!(sealed.len(), sealed_blob_size(size, 100));
-        assert!(max_plain_size(sealed.len(), 100) >= size);
+        assert_eq!(sealed.len(), sealed_blob_size(size, 100).unwrap());
+        assert!(max_plain_size(sealed.len(), 100).unwrap() >= size);
         assert_eq!(open_blob(&aek, &sealed, None).unwrap(), plain);
         let mut cut = sealed.clone();
         cut.truncate(sealed.len() - 1);
@@ -805,6 +806,25 @@ fn blobs_open_only_whole_and_in_order() {
     let mut legacy = from_base64(&p.iv).unwrap();
     legacy.extend(from_base64(&p.ct).unwrap());
     assert_eq!(open_blob(&aek, &legacy, None).unwrap(), b"old");
+
+    // B18: zero chunk size, invalid header lengths, overflow, and low-order X25519 points return Err.
+    assert!(sealed_blob_size(10, 0).is_err());
+    assert!(max_plain_size(100, 0).is_err());
+    assert!(seal_blob_chunk(&aek, &[0u8; 5], 0, b"hi", true).is_err());
+    assert!(open_blob_chunk(&aek, &[0u8; 5], 0, &[0u8; 20], true).is_err());
+    assert!(padded_length_from(usize::MAX, 32).is_err());
+    assert!(padded_length_from(usize::MAX - 10, 32).is_err());
+    let zero_pk = hex::encode([0u8; 32]);
+    assert!(seal_key(&aek, &zero_pk).is_err());
+    assert!(seal_root_key(&aek, &zero_pk, "u1").is_err());
+    let bad_sealed = SealedKey {
+        ephemeral_public_key: zero_pk.clone(),
+        encrypted_key: EncryptedPayload {
+            iv: to_base64(&[0u8; 12]),
+            ct: to_base64(&[0u8; 32]),
+        },
+    };
+    assert!(unseal_key(&bad_sealed, &[1u8; 32]).is_err());
 }
 
 #[test]
