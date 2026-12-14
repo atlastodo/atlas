@@ -149,6 +149,17 @@ fn check_prf(client_extension_results: &Value) -> AppResult<()> {
     }
 }
 
+/// Assertions carry no `prf.enabled` (only registrations report it), so refuse only a leaked PRF
+/// output.
+fn check_no_leaked_prf(client_extension_results: &Value) -> AppResult<()> {
+    if prf_report(client_extension_results) == PrfReport::LeakedOutput {
+        return Err(AppError::BadRequest(
+            "clientExtensionResults.prf.results must not be sent".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn transports_of(response: &RegistrationResponse) -> Vec<String> {
     const KNOWN: &[&str] = &["usb", "nfc", "ble", "smart-card", "hybrid", "internal"];
     let mut out: Vec<String> = Vec::new();
@@ -248,16 +259,15 @@ pub(super) fn validate_signup_passkey(state: &AppState, passkey: &SignupPasskey)
 }
 
 /// Verify a passkey signup's registration against the signup ceremony begun for `user_id`,
-/// spending it on `conn` (the signup's transaction).
+/// spending it immediately so a failed verification cannot replay the challenge.
 pub(super) async fn verify_signup_passkey(
     state: &AppState,
-    conn: &mut sqlx::PgConnection,
     user_id: Uuid,
     passkey: &SignupPasskey,
 ) -> AppResult<VerifiedPasskey> {
     let rp = relying_party(state)?;
     let challenge = response_challenge(passkey.credential.client_data_json()).map_err(invalid)?;
-    let ceremony = match take_challenge(&mut *conn, &challenge, "signup").await? {
+    let ceremony = match take_challenge(&state.pool, &challenge, "signup").await? {
         Some(c) if c.user_id == Some(user_id) => c,
         _ => return Err(invalid(NO_CEREMONY)),
     };
@@ -465,14 +475,17 @@ pub async fn register(
     )
     .await?;
 
-    let mut tx = state.pool.begin().await?;
-    let ceremony = match take_challenge(&mut *tx, &challenge, "register").await? {
+    // Spend the challenge outside the write transaction so a failed verification cannot roll it
+    // back and replay it.
+    let ceremony = match take_challenge(&state.pool, &challenge, "register").await? {
         Some(c) if c.user_id == Some(user.user_id) => c,
         _ => return Err(invalid(NO_CEREMONY)),
     };
     let credential = rp
         .verify_registration(&req.credential, &ceremony.state)
         .map_err(invalid)?;
+
+    let mut tx = state.pool.begin().await?;
     let has_root: bool = sqlx::query_scalar(
         "SELECT root_key_created_at IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
     )
@@ -704,6 +717,7 @@ async fn verify_assertion(
     fail: fn() -> AppError,
 ) -> AppResult<Asserted> {
     let rp = relying_party(state)?;
+    check_no_leaked_prf(credential.client_extension_results())?;
     let challenge = response_challenge(credential.client_data_json()).map_err(|_| fail())?;
     let ceremony = take_challenge(&state.pool, &challenge, purpose)
         .await?

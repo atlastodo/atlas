@@ -905,3 +905,45 @@ async fn a_taken_user_id_does_not_reveal_whether_the_email_is_taken() {
     assert_eq!(taken_status, StatusCode::CONFLICT);
     assert_eq!((taken_status, &taken), (free_status, &free));
 }
+
+#[tokio::test]
+async fn xwing_recovery_slot_is_accepted_and_oversized_is_rejected() {
+    use x_wing::{Decapsulator, KeyExport};
+    let router = setup().await;
+    let (acct, _) = signup(&router, false).await;
+    let recovery_kem = hex::encode(
+        x_wing::DecapsulationKey::from([7u8; 32])
+            .encapsulation_key()
+            .to_bytes(),
+    );
+
+    // An X-Wing slot past the 4 KiB post-quantum cap is rejected.
+    let mut huge_slot = wrap();
+    huge_slot["kem"] = json!("xwing");
+    huge_slot["enc"] = json!("ab".repeat(1120));
+    huge_slot["ct"] = json!("A".repeat(4096));
+    let mut bad_body = migrate_body(&acct);
+    bad_body["recovery_kem_public_key"] = json!(recovery_kem);
+    bad_body["recovery_encrypted_root_key"] = huge_slot;
+    let (status, _) = send(
+        &router,
+        "POST",
+        "/auth/root-key",
+        Some(&acct.access),
+        bad_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A valid X-Wing recovery slot (~2350 bytes) is accepted and stored.
+    let mut pq_slot = wrap();
+    pq_slot["kem"] = json!("xwing");
+    pq_slot["enc"] = json!("ab".repeat(1120));
+    let mut body = migrate_body(&acct);
+    body["recovery_kem_public_key"] = json!(recovery_kem);
+    body["recovery_encrypted_root_key"] = pq_slot;
+    let (status, resp) = send(&router, "POST", "/auth/root-key", Some(&acct.access), body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{resp:?}");
+    let rec = recovery_keys(&router, &acct.email).await;
+    assert_eq!(rec["recovery_encrypted_root_key"]["kem"], "xwing");
+}

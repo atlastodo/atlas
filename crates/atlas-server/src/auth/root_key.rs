@@ -32,6 +32,8 @@ use crate::state::AppState;
 pub const TODO_APP: &str = "todo";
 /// A wrapped 32-byte key is a small JSON object; anything much larger is not one.
 const MAX_WRAP_BYTES: usize = 1024;
+/// An X-Wing-sealed recovery slot also carries a 1120-byte ciphertext (2240 hex chars).
+const MAX_PQ_WRAP_BYTES: usize = 4096;
 /// How many app keys one request may carry; there are a handful of apps.
 const MAX_APP_KEYS: usize = 16;
 
@@ -93,10 +95,14 @@ pub fn check_offered_app(state: &AppState, app: &str) -> AppResult<()> {
 
 /// A wrapped key: an object with string `iv` and `ct` and nothing large.
 pub fn validate_wrap(field: &str, value: &Value) -> AppResult<()> {
+    validate_wrap_max(field, value, MAX_WRAP_BYTES)
+}
+
+fn validate_wrap_max(field: &str, value: &Value, max_bytes: usize) -> AppResult<()> {
     let shaped = value.as_object().is_some_and(|o| {
         o.get("iv").is_some_and(Value::is_string) && o.get("ct").is_some_and(Value::is_string)
     });
-    if !shaped || value.to_string().len() > MAX_WRAP_BYTES {
+    if !shaped || value.to_string().len() > max_bytes {
         return Err(AppError::BadRequest(format!(
             "{field} must be a wrapped key object"
         )));
@@ -108,14 +114,15 @@ pub fn validate_wrap(field: &str, value: &Value) -> AppResult<()> {
 /// form, or `kem: "xwing"` and `enc` (an X-Wing ciphertext, 1120 bytes of lowercase hex) in the
 /// post-quantum form ([`super::pq`]); not both.
 pub fn validate_recovery_slot(value: &Value) -> AppResult<()> {
-    validate_wrap("recovery_encrypted_root_key", value)?;
     match (value.get("epk"), value.get("kem"), value.get("enc")) {
-        (None, None, None) => Ok(()),
-        (Some(Value::String(epk)), None, None) if super::identity::is_hex_key(epk) => Ok(()),
+        (None, None, None) => validate_wrap("recovery_encrypted_root_key", value),
+        (Some(Value::String(epk)), None, None) if super::identity::is_hex_key(epk) => {
+            validate_wrap("recovery_encrypted_root_key", value)
+        }
         (None, Some(Value::String(kem)), Some(Value::String(enc)))
             if kem == "xwing" && is_xwing_ciphertext(enc) =>
         {
-            Ok(())
+            validate_wrap_max("recovery_encrypted_root_key", value, MAX_PQ_WRAP_BYTES)
         }
         _ => Err(AppError::BadRequest(
             "recovery_encrypted_root_key is sealed with either epk (32 bytes) or kem \"xwing\" and enc (1120 bytes), in lowercase hex".into(),
@@ -542,6 +549,37 @@ mod tests {
         sealed["epk"] = json!("AB".repeat(32));
         assert!(validate_recovery_slot(&sealed).is_err());
         assert!(validate_recovery_slot(&json!({ "iv": "A" })).is_err());
+    }
+
+    #[test]
+    fn an_xwing_recovery_slot_is_accepted_within_the_pq_cap() {
+        let mut pq = wrap();
+        pq["kem"] = json!("xwing");
+        pq["enc"] = json!("ab".repeat(1120));
+        assert!(validate_recovery_slot(&pq).is_ok());
+
+        // Missing wrap fields are still rejected even with valid kem + enc.
+        assert!(validate_recovery_slot(&json!({
+            "kem": "xwing",
+            "enc": "ab".repeat(1120),
+            "iv": "AAAAAAAAAAAAAAAA",
+        }))
+        .is_err());
+
+        // Combining epk and kem is rejected.
+        let mut both = pq.clone();
+        both["epk"] = json!("ab".repeat(32));
+        assert!(validate_recovery_slot(&both).is_err());
+
+        // Oversized X-Wing slots past MAX_PQ_WRAP_BYTES are rejected.
+        let mut huge = pq;
+        huge["ct"] = json!("A".repeat(MAX_PQ_WRAP_BYTES));
+        assert!(validate_recovery_slot(&huge).is_err());
+
+        // Standard wraps still keep the 1024-byte cap.
+        let mut big_plain = wrap();
+        big_plain["ct"] = json!("A".repeat(MAX_WRAP_BYTES));
+        assert!(validate_recovery_slot(&big_plain).is_err());
     }
 
     #[test]

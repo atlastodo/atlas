@@ -3132,3 +3132,61 @@ async fn a_todo_token_holder_cannot_recover_an_account_without_a_recovery_key() 
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn multibyte_utf8_device_name_over_100_bytes_truncates_cleanly() {
+    let router = setup().await;
+    let email = unique_email();
+    // 35 three-byte characters (105 bytes): byte 100 lands mid-codepoint.
+    let cjk = "日".repeat(35);
+    let (status, signup) = send(
+        &router,
+        "POST",
+        "/auth/signup",
+        None,
+        with_keys(json!({
+            "email": email,
+            "password": PASSWORD,
+            "device_name": cjk,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{signup:?}");
+
+    // 4-byte emoji straddling byte 100.
+    let emoji = format!("{}🎉", "a".repeat(99));
+    let (status, login) = send(
+        &router,
+        "POST",
+        "/auth/login",
+        None,
+        json!({
+            "email": email,
+            "password": PASSWORD,
+            "device_name": emoji,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login:?}");
+
+    let (status, sessions) = send(
+        &router,
+        "GET",
+        "/auth/sessions",
+        login["access_token"].as_str(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = sessions.as_array().unwrap();
+    let first = sessions
+        .iter()
+        .find(|s| s["device_id"] == signup["device_id"])
+        .unwrap();
+    let second = sessions
+        .iter()
+        .find(|s| s["device_id"] == login["device_id"])
+        .unwrap();
+    assert_eq!(first["device_name"], "日".repeat(33));
+    assert_eq!(second["device_name"], "a".repeat(99));
+}

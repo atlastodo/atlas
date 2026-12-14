@@ -106,6 +106,9 @@ pub enum AppError {
     PayloadTooLarge,
     #[error("too many requests")]
     TooManyRequests,
+    /// Rate-limited with a known retry delay: `429` with `Retry-After` of this many seconds.
+    #[error("too many requests")]
+    RateLimited(u64),
     /// The server is at a global capacity limit: `503` with `Retry-After` of this many seconds.
     #[error("server busy, try again shortly")]
     Busy(u64),
@@ -153,7 +156,7 @@ impl AppError {
             AppError::LastUnlockMethod => StatusCode::CONFLICT,
             AppError::Filesystem(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            AppError::TooManyRequests | AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Database(_) | AppError::ObjectStore(_) | AppError::Internal => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -216,6 +219,17 @@ impl IntoResponse for AppError {
                     "app": app,
                     "scope": scope,
                 })),
+            )
+                .into_response();
+        }
+        if let AppError::RateLimited(retry_after) = self {
+            return (
+                status,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    retry_after.max(1).to_string(),
+                )],
+                Json(json!({ "error": self.to_string() })),
             )
                 .into_response();
         }

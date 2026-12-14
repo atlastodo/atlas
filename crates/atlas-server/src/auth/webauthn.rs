@@ -114,6 +114,9 @@ impl AssertionResponse {
     pub fn client_data_json(&self) -> &str {
         str_at(&self.0, &["response", "clientDataJSON"]).unwrap_or_default()
     }
+    pub fn client_extension_results(&self) -> &Value {
+        self.0.get("clientExtensionResults").unwrap_or(&Value::Null)
+    }
     pub fn raw_id(&self) -> &str {
         str_at(&self.0, &["rawId"]).unwrap_or_default()
     }

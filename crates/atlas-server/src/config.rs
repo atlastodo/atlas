@@ -54,6 +54,42 @@ fn parse_bind_addr(raw: &str) -> Result<IpAddr, String> {
     })
 }
 
+/// Parse `CORS_ALLOWED_ORIGINS` (comma-separated exact origins; unset or empty allows any origin).
+/// Invalid HTTP header values or entries without a scheme fail at startup instead of being
+/// silently dropped.
+pub fn parse_cors_allowed_origins(
+    raw: Option<&str>,
+) -> Result<Option<Vec<axum::http::HeaderValue>>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !entry.contains("://") {
+            return Err(format!(
+                "CORS_ALLOWED_ORIGINS entry {entry:?} must be an origin such as https://todo.example.com"
+            ));
+        }
+        let value = entry.parse::<axum::http::HeaderValue>().map_err(|_| {
+            format!("CORS_ALLOWED_ORIGINS entry {entry:?} is not a valid HTTP header value")
+        })?;
+        origins.push(value);
+    }
+    if origins.is_empty() {
+        return Err("CORS_ALLOWED_ORIGINS must name at least one origin".into());
+    }
+    Ok(Some(origins))
+}
+
+/// `CORS_ALLOWED_ORIGINS`, validated by [`Config::from_env`] at startup.
+pub fn cors_allowed_origins() -> Result<Option<Vec<axum::http::HeaderValue>>, String> {
+    parse_cors_allowed_origins(env_value("CORS_ALLOWED_ORIGINS").as_deref())
+}
+
 /// Placeholder JWT secrets that must never reach production (they make access tokens forgeable).
 const KNOWN_WEAK_JWT_SECRETS: &[&str] = &[
     "change-me-please-32-bytes-minimum",
@@ -351,6 +387,7 @@ impl Config {
         validate_jwt_secret(&jwt_secret)?;
         db_max_connections()?;
         bind_addr()?;
+        cors_allowed_origins()?;
         crate::ratelimit::validate_env(
             std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
@@ -772,5 +809,30 @@ mod tests {
             .contains("S3_BUCKET"));
         assert!(parse_blob_backend(s("s3"), s(" "), None).is_err());
         assert!(parse_blob_backend(s("gcs"), None, None).is_err());
+    }
+
+    #[test]
+    fn cors_allowed_origins_validates_entries() {
+        assert_eq!(parse_cors_allowed_origins(None), Ok(None));
+        assert_eq!(parse_cors_allowed_origins(Some("   ")), Ok(None));
+        let ok =
+            parse_cors_allowed_origins(Some(" https://todo.example.com , http://localhost:5173 "))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                axum::http::HeaderValue::from_static("https://todo.example.com"),
+                axum::http::HeaderValue::from_static("http://localhost:5173"),
+            ]
+        );
+        for bad in [
+            ",",
+            "todo.example.com",
+            "https://todo.example.com,https://bad\n.example",
+        ] {
+            let err = parse_cors_allowed_origins(Some(bad)).unwrap_err();
+            assert!(err.contains("CORS_ALLOWED_ORIGINS"), "{bad:?}: {err}");
+        }
     }
 }
