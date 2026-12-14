@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// The third-party notices of what a release ships: the server's Rust crates (`cargo metadata`,
-// the normal-dependency closure of atlas-server), grouped by identical licence text, as
-// THIRD_PARTY_NOTICES.txt in the server image and on the GitHub Release. cargo-deny (deny.toml)
-// gates which licences those crates may have.
+// The third-party notices of what a release ships: the server and client core's Rust crates
+// (`cargo metadata`, the normal-dependency closure of atlas-server and atlas-bridge), grouped by
+// identical licence text, as THIRD_PARTY_NOTICES.txt in the server image and on the GitHub
+// Release. cargo-deny (deny.toml) gates which licences those crates may have.
 //
 //   node scripts/third-party-licenses.mjs --notices FILE
 //
@@ -30,8 +30,8 @@ function rustPackages() {
   );
   const byId = new Map(meta.packages.map((p) => [p.id, p]));
   const nodes = new Map(meta.resolve.nodes.map((n) => [n.id, n]));
-  // The Rust program a release ships: the server.
-  const shipped = ["atlas-server"];
+  // The Rust binaries a release ships: the server and the client core bridge.
+  const shipped = ["atlas-server", "atlas-bridge"];
   const roots = meta.packages.filter((p) => shipped.includes(p.name));
   const seen = new Set();
   const queue = roots.map((p) => p.id);
@@ -96,7 +96,7 @@ function writeNotices(file) {
       out.push(...names, "", text, "", "-".repeat(78), "");
     }
   };
-  section("Rust crates (the server)", rustPackages());
+  section("Rust crates (the server and client core)", rustPackages());
   fs.writeFileSync(file, out.join("\n"));
   console.log(`Wrote ${file} (${(fs.statSync(file).size / 1024).toFixed(0)} KiB)`);
 }

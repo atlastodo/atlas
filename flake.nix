@@ -1,5 +1,5 @@
 {
-  description = "Atlas: the local-first sync server (package and NixOS module) and the pinned Atlas Todo web build";
+  description = "Atlas: the local-first sync server (package and NixOS module)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

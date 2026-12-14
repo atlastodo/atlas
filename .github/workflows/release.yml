@@ -63,6 +63,13 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml ($manifest). Run version:bump before tagging."
             exit 1
           fi
+          for pubspec in dart/atlas_core/pubspec.yaml dart/atlas_client/pubspec.yaml dart/atlas_sdk/pubspec.yaml; do
+            dart_version="$(sed -nE 's/^version:[[:space:]]*([^[:space:]]+)$/\1/p' "$pubspec" | head -1)"
+            if [ "$version" != "$dart_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match $pubspec ($dart_version). Run version:bump before tagging."
+              exit 1
+            fi
+          done
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [[ "$version" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
       - name: Extract the release notes

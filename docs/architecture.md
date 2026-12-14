@@ -224,14 +224,14 @@ roles, project keys), blob storage for attachments and accounts stay the engine'
 
 ### Discovery
 
-`GET /discovery` is public and reads no database (here with `ATLAS_APPS=todo,journal,vault`):
+`GET /discovery` is public and reads no database (here with `ATLAS_APPS=todo,journal,vault` and passkeys enabled):
 
 ```json
 {
   "service": "atlas-server",
-  "version": "0.1.11",
-  "protocol_version": 6,
-  "min_protocol_version": 6,
+  "version": "0.2.0",
+  "protocol_version": 7,
+  "min_protocol_version": 7,
   "capabilities": [
     "api_tokens",
     "app_manifests",
@@ -239,12 +239,14 @@ roles, project keys), blob storage for attachments and accounts stay the engine'
     "root_key",
     "app_scoped_sync",
     "app_scoped_api_tokens",
-    "api_token_policies"
+    "api_token_policies",
+    "access_classes",
+    "passkeys"
   ],
   "apps": [
-    { "id": "todo", "name": "Atlas Todo", "version": 1 },
-    { "id": "journal", "name": "Atlas Journal", "version": 1 },
-    { "id": "vault", "name": "Atlas Vault", "version": 1 }
+    { "id": "todo", "name": "Atlas Todo", "version": 2 },
+    { "id": "journal", "name": "Atlas Journal", "version": 2 },
+    { "id": "vault", "name": "Atlas Vault", "version": 3 }
   ]
 }
 ```
@@ -418,9 +420,7 @@ A lock per caller would not be enough, because a partition also receives rows fa
 other users' transactions, so two pushers who share a project can interleave inside one target
 partition. Locking every partition a transaction might write, in sorted order, would work but
 needs the full write set up front. Pushes are short, so one global lock is the simplest choice
-that is provably correct, and a single key taken first cannot deadlock. Pushes from all users
-queue on it, each holding a pooled connection while it waits, so `DB_MAX_CONNECTIONS` bounds how
-many can wait at once.
+that is provably correct, and a single key taken first cannot deadlock.
 
 Server-authored ops (membership rows, revocation tombstones) are stamped by one server clock.
 Receiving a push moves that clock past the push's newest stamp, so these ops order after what
@@ -606,7 +606,7 @@ recovery phrase ── recovery key ─── wraps (recovery slot) ──┐
                                                          ▼
                                     account root key (random 256-bit)
                                                          │ wraps, one per app (account_app_keys)
-                               ┌─────────────────────────┴──────────── … notes, vault (later)
+                               ┌─────────────────────────┴──────────── journal, vault, …
                                todo app key = the DEK (personal data key)
                                │ encrypts                    │ wraps
                                personal fields               X25519 private key (todo identity)
@@ -755,12 +755,11 @@ the server has `WEBAUTHN_RP_ID`, which adds the `passkeys` capability to discove
   recovery, a scheduled deletion and a dropped root delete them. Recovery of a passkey-only
   account sets a password; the user adds passkeys again afterwards. Cancelling a deletion takes
   the password, so a passkey-only account recovers first.
-- **Platforms.** The web app uses `navigator.credentials`; Android uses Credential Manager through
-  the app's `modules/atlas-passkeys`, which passes WebAuthn JSON through unchanged and needs the
-  domain's Digital Asset Links (`/.well-known/assetlinks.json`, served from
-  `ANDROID_APP_PACKAGE` / `ANDROID_APP_CERT_SHA256`). The desktop app runs from `app://atlas-todo`,
-  an origin no relying party ID can match, so it offers no passkeys; iOS has no support yet. Every
-  route here except sign-up and sign-in is `InteractiveAuthUser`.
+- **Platforms.** The web app uses `navigator.credentials`; Android uses Credential Manager
+  (passing WebAuthn JSON through unchanged) and needs the domain's Digital Asset Links
+  (`/.well-known/assetlinks.json`, served from `ANDROID_APP_PACKAGE` / `ANDROID_APP_CERT_SHA256`).
+  The Linux desktop app has no web origin a relying party ID can match, so it offers no passkeys;
+  iOS has no support yet. Every route here except sign-up and sign-in is `InteractiveAuthUser`.
 
 ### Login and the password KDF
 
@@ -969,7 +968,7 @@ holds only for those exact keys. If a key changes, the dialog shows a warning in
 
 #### Sharing flow
 
-The share dialog (`ShareDialog.tsx`) ties this together:
+The share dialog ties this together:
 
 - The first share mints the project's key and re-encrypts the project under it. Each invitee then
   gets it sealed to their public key.

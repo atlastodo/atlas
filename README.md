@@ -146,8 +146,9 @@ Your password never leaves your device. The client derives a login hash for the 
 that unlocks your encryption keys. Field values are encrypted with AES-256-GCM before they sync,
 and shared projects use a per-project key sealed to each member's public key.
 
-The server sees who you are, which entities exist, when they change and a few plaintext routing
-fields such as a task's project id. It cannot read titles, notes, names or attachment contents.
+The server sees who you are, which shared project an item belongs to (none for personal items),
+when entities change, and attachment blob hashes. It cannot read item types, field names, titles,
+notes, names or attachment contents.
 A 24-word recovery phrase, shown at signup, is the only way back if you forget your password.
 On servers that enable them, passkeys (with the WebAuthn PRF extension) can sign in and unlock your
 data too, next to a password or instead of one.

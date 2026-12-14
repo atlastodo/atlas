@@ -43,7 +43,7 @@ for t in "${targets[@]}"; do
       [[ -n "$ANDROID_NDK_HOME" ]] || { echo "build-core-binaries: no Android NDK (ANDROID_NDK_HOME)" >&2; exit 1; }
       export ANDROID_NDK_HOME
       dir="$stage/android"
-      cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 -o "$dir/jniLibs" build -p atlas-bridge --release
+      cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 -o "$dir/jniLibs" build -p atlas-bridge --release --locked
       for abi in arm64-v8a armeabi-v7a x86_64; do
         [[ -f "$dir/jniLibs/$abi/libatlas_bridge.so" ]] || { echo "build-core-binaries: no $abi build" >&2; exit 1; }
       done
@@ -53,14 +53,14 @@ for t in "${targets[@]}"; do
       [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || { echo "build-core-binaries: linux needs an x86_64 Linux host" >&2; exit 1; }
       dir="$stage/linux"
       mkdir -p "$dir"
-      cargo build -p atlas-bridge --release
+      cargo build -p atlas-bridge --release --locked
       cp target/release/libatlas_bridge.so "$dir/"
       pack "atlas-core-$version-linux-x86_64.tar.gz" "$dir"
       ;;
     web)
       dir="$stage/web"
       mkdir -p "$dir"
-      cargo build -p atlas-bridge --release --target wasm32-unknown-unknown
+      cargo build -p atlas-bridge --release --locked --target wasm32-unknown-unknown
       wasm-bindgen --target web --no-typescript --out-dir "$dir" target/wasm32-unknown-unknown/release/atlas_bridge.wasm
       wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
         "$dir/atlas_bridge_bg.wasm" -o "$dir/atlas_bridge_bg.wasm"

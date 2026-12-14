@@ -160,7 +160,7 @@ in
         ATLAS_APPS = "todo";
         OP_RETENTION_DAYS = 60;
         AUTH_RATE_LIMIT_TRUST_FORWARDED = true;
-        CORS_ALLOWED_ORIGINS = "https://todo.example.com,app://atlas-todo";
+        CORS_ALLOWED_ORIGINS = "https://todo.example.com";
         WEBAUTHN_RP_ID = "todo.example.com";
       };
       description = ''

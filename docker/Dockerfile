@@ -5,7 +5,7 @@
 # served by pointing STATIC_DIR at it (a mounted directory). Without one the server is API only.
 #
 # Toolchain pin -- bump it together with devenv (devenv.lock) and CI:
-#   rust:1.99    must stay >= rust-version in Cargo.toml
+#   rust:1.100   must stay >= rust-version in Cargo.toml
 
 # Stage 1: Compile the Rust backend binary
 FROM rust:1.100-bookworm AS server-builder
@@ -19,12 +19,16 @@ RUN rustup toolchain install --no-self-update
 # Cache dependencies: copy manifests first.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/atlas-core/Cargo.toml crates/atlas-core/Cargo.toml
+COPY crates/atlas-client/Cargo.toml crates/atlas-client/Cargo.toml
+COPY crates/atlas-bridge/Cargo.toml crates/atlas-bridge/Cargo.toml
 COPY crates/atlas-server/Cargo.toml crates/atlas-server/Cargo.toml
 
 # Dummy sources so the dependencies compile into a cached layer. `|| true`: the stubs themselves
 # may not link; only the dependency artifacts matter here.
-RUN mkdir -p crates/atlas-core/src crates/atlas-server/src \
+RUN mkdir -p crates/atlas-core/src crates/atlas-client/src crates/atlas-bridge/src crates/atlas-server/src \
     && echo "pub fn _stub() {}" > crates/atlas-core/src/lib.rs \
+    && echo "" > crates/atlas-client/src/lib.rs \
+    && echo "" > crates/atlas-bridge/src/lib.rs \
     && echo "fn main() {}" > crates/atlas-server/src/main.rs \
     && echo "" > crates/atlas-server/src/lib.rs \
     && cargo build --release --locked -p atlas-server || true

@@ -88,7 +88,7 @@ jobs:
           ci='^\.github/workflows/ci\.yml$'
           rust="^(crates/|migrations/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.config/nextest\.toml$|deny\.toml$)|$ci"
           # The flake's packages build from the Rust tree with the flake's nixpkgs.
-          nix="^(flake\.(nix|lock)$|nix/)|$rust|^manifests/|^test-vectors/|^apps\.lock\.json$"
+          nix="^(flake\.(nix|lock)$|nix/)|$rust|^manifests/|^test-vectors/"
           deps="^(Cargo\.(toml|lock)|deny\.toml|crates/[^/]+/Cargo\.toml)$|$ci"
           has() { if grep -qE "$1" <<<"$files"; then echo true; else echo false; fi; }
           {
