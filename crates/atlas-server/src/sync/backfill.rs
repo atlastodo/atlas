@@ -253,14 +253,25 @@ pub(crate) async fn accept_backfill_ops(
 
 /// Drops protocol-7 `Set` ops whose scope is not `project_id` (personal DEK rows from before
 /// first share, or superseded rows from another project before a move) so a joining member never
-/// receives ciphertext from another scope that would stay permanently locked.
+/// receives ciphertext from another scope that would stay permanently locked. For `todo.project`,
+/// unscoped rows (`scope: None`) are kept only when no `scope: Some(project_id)` row exists yet
+/// (a project shared before rescoping).
 fn filter_backfill_ops(ops: Vec<WireOperation>, project_id: Uuid) -> Vec<WireOperation> {
+    let has_scoped_project = ops.iter().any(|op| {
+        op.entity == atlas_core::WireKind::TodoProject
+            && matches!(op.change, Change::Set { .. })
+            && op.scope == Some(project_id)
+    });
     ops.into_iter()
         .filter(|op| match (op.entity, &op.change) {
-            (
-                atlas_core::WireKind::TodoSealed | atlas_core::WireKind::TodoProject,
-                Change::Set { .. },
-            ) => op.scope == Some(project_id),
+            (atlas_core::WireKind::TodoSealed, Change::Set { .. }) => op.scope == Some(project_id),
+            (atlas_core::WireKind::TodoProject, Change::Set { .. }) => {
+                if has_scoped_project {
+                    op.scope == Some(project_id)
+                } else {
+                    op.scope.is_none() || op.scope == Some(project_id)
+                }
+            }
             _ => true,
         })
         .collect()
@@ -415,5 +426,51 @@ mod tests {
             ts_new > ts_old,
             "newer rotated field must still outrank older field after backfill"
         );
+    }
+
+    #[test]
+    fn filter_backfill_keeps_unscoped_project_until_rescoped() {
+        let project_id = Uuid::now_v7();
+        let node = Uuid::now_v7();
+        let ts = Hlc {
+            wall_ms: 100,
+            counter: 0,
+            node,
+        };
+        let unscoped = vec![WireOperation::set(
+            WireKind::TodoProject,
+            project_id,
+            None,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            json!({"v": "pre_rescope"}),
+            ts,
+        )];
+        assert_eq!(filter_backfill_ops(unscoped, project_id).len(), 1);
+
+        let rescoped = vec![
+            WireOperation::set(
+                WireKind::TodoProject,
+                project_id,
+                None,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                json!({"v": "personal_dek"}),
+                ts,
+            ),
+            WireOperation::set(
+                WireKind::TodoProject,
+                project_id,
+                Some(project_id),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                json!({"v": "project_key"}),
+                Hlc {
+                    wall_ms: 101,
+                    counter: 0,
+                    node,
+                },
+            ),
+        ];
+        let filtered = filter_backfill_ops(rescoped, project_id);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].scope, Some(project_id));
     }
 }

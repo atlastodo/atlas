@@ -897,5 +897,305 @@ void main() {
       expect(sent, 1);
       expect(delivered, [('guest', k1Id)]);
     });
+
+    test('SH-3: personal edit pulled while moving task to shared project is re-sealed under project key', () async {
+      final dek = generateKey();
+      final pek = generateKey();
+      final kid = projectKeyId(pek);
+      final ring = Keyring(dek: dek)
+        ..addProjectKey('p1', kid, pek)
+        ..setCanonical('p1', kid);
+      final codec = WireCodec(policy);
+      final personalEdit = await codec.encode(
+        Operation.set(
+          id: 'personal-est',
+          entity: 'task',
+          entityId: 't1',
+          field: 'estimate_min',
+          value: 90,
+          ts: const Hlc(20, 0, 'other-dev'),
+        ),
+        ScopeKey(dek, dekKeyId, const KeyScope.personal()),
+        ring,
+      );
+      final pushed = <Map<String, Object?>>[];
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') {
+            final since = int.parse(req.url.queryParameters['since'] ?? '0');
+            return _jsonRes({
+              'cursor': 2,
+              'operations': since < 2 ? [personalEdit] : <Object?>[],
+            });
+          }
+          if (req.url.path == '/sync/push') {
+            final ops = (jsonDecode(req.body)['operations'] as List).cast<Map<String, Object?>>();
+            pushed.addAll(ops);
+            return _jsonRes({'cursor': 3, 'applied': ops.length});
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          'p1': MappedEntity('project', {'name': 'Shared'}),
+          't1': MappedEntity('task', {'title': 'Task', 'project_id': 'p1'}),
+        };
+      final state = SyncState(userId: userId, node: node)
+        ..cursor = 1
+        ..baseline = {
+          'p1': MappedEntity('project', {'name': 'Shared'}),
+          't1': MappedEntity('task', {'title': 'Task', 'project_id': null}),
+        };
+      state.entities['p1'] = SyncedEntity('project')..lww.set('name', 'Shared', const Hlc(5, 0, node));
+      state.entities['pm-1'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', const Hlc(5, 0, node))
+        ..lww.set('user_id', userId, const Hlc(5, 0, node))
+        ..lww.set('role', 'owner', const Hlc(5, 0, node))
+        ..lww.set('state', 'active', const Hlc(5, 0, node));
+      state.entities['t1'] = SyncedEntity('task')
+        ..lww.set('title', 'Task', const Hlc(10, 0, node))
+        ..lww.set('project_id', null, const Hlc(10, 0, node));
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      final decodedPushed = await codec.decode(pushed, ring);
+      final estOp = decodedPushed.where((o) => o.entityId == 't1' && o.field == 'estimate_min').single;
+      expect(estOp.value, 90);
+      expect(estOp.scope, 'p1');
+    });
+
+    test('SY-S-14: 410 snapshot reset after removal drops queued task edit and comment instead of leaking to personal', () async {
+      final dek = generateKey();
+      final pek = generateKey();
+      final kid = projectKeyId(pek);
+      // After removal and restart, the keyring no longer holds p1's key.
+      final ring = Keyring(dek: dek);
+      final serverRing = Keyring(dek: dek)
+        ..addProjectKey('p1', kid, pek)
+        ..setCanonical('p1', kid);
+      final codec = WireCodec(policy);
+      final lockedTaskProj = await codec.encode(
+        Operation.set(id: 'proj-link', entity: 'task', entityId: 't1', field: 'project_id', value: 'p1', ts: const Hlc(5, 0, node)),
+        ScopeKey(pek, kid, const KeyScope.project('p1')),
+        serverRing,
+      );
+      final pushed = <Map<String, Object?>>[];
+      var snapshotCalls = 0;
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') {
+            final since = int.parse(req.url.queryParameters['since'] ?? '0');
+            if (since < 10) return _jsonRes({'code': 'cursor_expired', 'error': 'cursor expired'}, 410);
+            return _jsonRes({'cursor': 10, 'operations': <Object?>[]});
+          }
+          if (req.url.path == '/sync/snapshot') {
+            snapshotCalls++;
+            return _jsonRes({
+              'cursor': 10,
+              'operations': [
+                lockedTaskProj,
+                {
+                  'id': 'del-t1',
+                  'entity': 'todo.sealed',
+                  'entity_id': 't1',
+                  'scope': null,
+                  'op': 'delete',
+                  'ts': const Hlc(20, 0, 'srv').toJson(),
+                },
+                {
+                  'id': 'pm-u',
+                  'entity': 'project_member',
+                  'entity_id': 'pm-1',
+                  'scope': null,
+                  'op': 'set',
+                  'field': 'user_id',
+                  'value': userId,
+                  'ts': const Hlc(1, 0, 'srv').toJson(),
+                },
+                {
+                  'id': 'pm-p',
+                  'entity': 'project_member',
+                  'entity_id': 'pm-1',
+                  'scope': null,
+                  'op': 'set',
+                  'field': 'project_id',
+                  'value': 'p1',
+                  'ts': const Hlc(1, 0, 'srv').toJson(),
+                },
+                {
+                  'id': 'pm-del',
+                  'entity': 'project_member',
+                  'entity_id': 'pm-1',
+                  'scope': null,
+                  'op': 'delete',
+                  'ts': const Hlc(20, 0, 'srv').toJson(),
+                },
+              ],
+            });
+          }
+          if (req.url.path == '/sync/push') {
+            final ops = (jsonDecode(req.body)['operations'] as List).cast<Map<String, Object?>>();
+            pushed.addAll(ops);
+            return _jsonRes({'cursor': 11, 'applied': ops.length});
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Shared task', 'notes': 'Offline edit', 'project_id': 'p1'}),
+          'c1': MappedEntity('comment', {'task_id': 't1', 'body': 'Offline comment'}),
+        };
+      final state = SyncState(userId: userId, node: node)
+        ..cursor = 1
+        ..baseline = {
+          't1': MappedEntity('task', {'title': 'Shared task', 'notes': '', 'project_id': 'p1'}),
+        };
+      state.entities['pm-1'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', const Hlc(1, 0, 'srv'))
+        ..lww.set('user_id', userId, const Hlc(1, 0, 'srv'))
+        ..lww.set('state', 'active', const Hlc(1, 0, 'srv'));
+      state.entities['t1'] = SyncedEntity('task')
+        ..lww.set('title', 'Shared task', const Hlc(5, 0, node))
+        ..lww.set('notes', '', const Hlc(5, 0, node))
+        ..lww.set('project_id', 'p1', const Hlc(5, 0, node));
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(snapshotCalls, greaterThanOrEqualTo(2));
+      expect(pushed, isEmpty);
+      expect(state.leftDiscarded, greaterThan(0));
+      expect(host.data.containsKey('c1'), isFalse);
+      expect(host.data.containsKey('t1'), isFalse);
+    });
+
+    test('SY-S-13 / SY-S-14: rejected task move defers queued comment until undo snapshot drops it', () async {
+      final dek = generateKey();
+      final ring = Keyring(dek: dek);
+      final pushedIds = <String>[];
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') return _jsonRes({'cursor': 2, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/snapshot') {
+            return _jsonRes({
+              'cursor': 2,
+              'operations': [
+                {
+                  'id': 'del-t1',
+                  'entity': 'todo.sealed',
+                  'entity_id': 't1',
+                  'scope': null,
+                  'op': 'delete',
+                  'ts': const Hlc(20, 0, 'srv').toJson(),
+                },
+              ],
+            });
+          }
+          if (req.url.path == '/sync/push') {
+            final ops = (jsonDecode(req.body)['operations'] as List).cast<Map<String, Object?>>();
+            if (ops.any((o) => o['entity_id'] == 't1')) {
+              return _jsonRes({'error': 'this item was moved to a project you are not a member of'}, 403);
+            }
+            for (final o in ops) {
+              pushedIds.add(o['entity_id'] as String);
+            }
+            return _jsonRes({'cursor': 3, 'applied': ops.length});
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Revoked task', 'project_id': null}),
+          'c1': MappedEntity('comment', {'task_id': 't1', 'body': 'Offline comment'}),
+        };
+      final state = SyncState(userId: userId, node: node)..cursor = 2;
+      state.entities['t1'] = SyncedEntity('task')
+        ..lww.set('title', 'Revoked task', const Hlc(5, 0, node))
+        ..lww.set('project_id', null, const Hlc(30, 0, node));
+      state.entities['c1'] = SyncedEntity('comment')
+        ..lww.set('task_id', 't1', const Hlc(25, 0, node))
+        ..lww.set('body', 'Offline comment', const Hlc(25, 0, node));
+      // Comment was queued BEFORE the task move (as happens when commenting then moving offline).
+      state.outbox.addAll([
+        Operation.set(id: 'op-c-link', entity: 'comment', entityId: 'c1', field: 'task_id', value: 't1', ts: const Hlc(25, 0, node)),
+        Operation.set(
+          id: 'op-c-body',
+          entity: 'comment',
+          entityId: 'c1',
+          field: 'body',
+          value: 'Offline comment',
+          ts: const Hlc(25, 0, node),
+        ),
+        Operation.set(id: 'op-t-move', entity: 'task', entityId: 't1', field: 'project_id', value: null, ts: const Hlc(30, 0, node)),
+      ]);
+      state.baseline = {...host.data};
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(pushedIds, isNot(contains('c1')));
+      expect(engine.pending, 0);
+      expect(host.data.containsKey('c1'), isFalse);
+      expect(host.data.containsKey('t1'), isFalse);
+    });
+
+    test('SY-S-13: rejected new task drops its queued child activity instead of sticking in outbox', () async {
+      final dek = generateKey();
+      final pek = generateKey();
+      final kid = projectKeyId(pek);
+      final ring = Keyring(dek: dek)
+        ..addProjectKey('p1', kid, pek)
+        ..setCanonical('p1', kid);
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') return _jsonRes({'cursor': 2, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/snapshot') return _jsonRes({'cursor': 2, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/push') {
+            return _jsonRes({'error': 'requires editor role'}, 403);
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          't-new': MappedEntity('task', {'title': 'Forbidden task', 'project_id': 'p1'}),
+          'act-1': MappedEntity('activity', {'task_id': 't-new', 'kind': 'created', 'actor_id': userId}),
+        };
+      final state = SyncState(userId: userId, node: node)..cursor = 2;
+      state.entities['pm-1'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', const Hlc(1, 0, 'srv'))
+        ..lww.set('user_id', userId, const Hlc(1, 0, 'srv'))
+        ..lww.set('role', 'commenter', const Hlc(1, 0, 'srv'))
+        ..lww.set('state', 'active', const Hlc(1, 0, 'srv'));
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(engine.pending, 0);
+      expect(state.leftDiscarded, 0);
+      expect(state.rejected, isNotEmpty);
+      expect(host.data.containsKey('t-new'), isFalse);
+      expect(host.data.containsKey('act-1'), isFalse);
+    });
   });
 }

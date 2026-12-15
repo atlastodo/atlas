@@ -916,13 +916,21 @@ Each sync round in `SyncEngine` follows this order:
 3. **Rescoping timestamps.** First-time sharing (`rescopeProject`) re-writes unchanged fields at
    `successorHlc` so concurrent offline edits still win. Moving an entity across scopes stamps
    its re-written fields from the current clock so they beat any earlier revocation tombstone a
-   collaborator may hold from a project they previously left. If a straggler field sealed under a
-   former shared project's key later arrives for an entity whose merged scope is personal, the
-   client re-seals that field under the personal DEK so every device of the account can still
-   read it after leaving the project.
+   collaborator may hold from a project they previously left. If a winning remote protocol-7
+   field arrives under a wire scope that no longer matches the entity's current merged scope
+   (personal→shared, shared→personal, or project A→project B), a device with write permission
+   and the target scope's key re-seals that field under the current scope so all devices and
+   members in the target scope converge.
 4. **Left-project and locked-op pruning.** Membership checks read `user_id` and `project_id` from
    the underlying LWW fields (including tombstoned `project_member` rows the server writes on
    leave/removal) so queued ops for left projects are discarded and undone from a snapshot.
+   Before a snapshot reset clears local entity state (e.g. on `410 cursor_expired`), the engine
+   preserves each queued op's pre-reset project scope so offline edits and comments targeting a
+   left project whose keys are no longer held are still dropped rather than leaking into personal
+   scope; queued child ops whose parent is tombstoned or unmappable are dropped as well. During
+   push, parent entities go before scope-linked child entities, and any child op linking to an
+   entity refused for good in the same push is deferred until after the undo snapshot so a
+   rejected scope move cannot leak a child op into the wrong scope.
    Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
    the op's timestamp are pruned rather than kept indefinitely.
 

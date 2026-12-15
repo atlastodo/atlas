@@ -25,12 +25,14 @@ class Operation {
     required this.value,
     required this.ts,
     this.scope,
+    this.legacy = false,
   }) : isDelete = false,
        access = null;
   const Operation.delete({required this.id, required this.entity, required this.entityId, required this.ts, this.access, this.scope})
     : isDelete = true,
       field = null,
-      value = null;
+      value = null,
+      legacy = false;
 
   final String id;
   final String entity; // the real kind (or wire kind for an unresolved kindless delete)
@@ -41,6 +43,7 @@ class Operation {
   final bool isDelete;
   final String? access;
   final String? scope;
+  final bool legacy;
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -347,7 +350,7 @@ extension on WireCodec {
       return Operation.delete(id: id, entity: kind, entityId: entityId, ts: ts);
     }
     final field = w['field'] as String, value = w['value'];
-    Operation set(Object? v) => Operation.set(id: id, entity: kind, entityId: entityId, field: field, value: v, ts: ts);
+    Operation set(Object? v) => Operation.set(id: id, entity: kind, entityId: entityId, field: field, value: v, ts: ts, legacy: true);
     if (!policy.legacyEncrypted(kind, field)) return set(value);
     final env = FieldEnvelope.tryParse(value);
     if (env == null) {
