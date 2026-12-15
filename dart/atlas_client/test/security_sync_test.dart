@@ -662,4 +662,240 @@ void main() {
       await expectLater(api.getBlob('abc'), throwsA(isA<UpgradeRequired>().having((e) => e.minProtocol, 'minProtocol', 8)));
     });
   });
+
+  group('Offline queueing, pull-before-push, tombstoned memberships, locked pruning & retired key delivery', () {
+    test('SY-S-4: offline sync diffs local edits into outbox before network calls fail', () async {
+      final dek = generateKey();
+      final ring = Keyring(dek: dek);
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Offline task'}),
+        };
+      var now = 1000;
+      final api = AtlasApi('https://example.test', client: MockClient((_) async => throw http.ClientException('offline')));
+      final state = SyncState(userId: userId, node: node)..cursor = 1;
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => now)
+        ..hydrateKeys = () async => throw NetworkError('offline');
+
+      await engine.sync();
+      expect(engine.phase, SyncPhase.offline);
+      expect(engine.pending, 1);
+      expect(state.outbox.single.ts.wallMs, 1000);
+    });
+
+    test('pull-before-push seals queued offline edit under remote shared project scope', () async {
+      final dek = generateKey();
+      final pek = generateKey();
+      final kid = projectKeyId(pek);
+      final ring = Keyring(dek: dek)
+        ..addProjectKey('p1', kid, pek)
+        ..setCanonical('p1', kid);
+      final codec = WireCodec(policy);
+      final projScope = ScopeKey(pek, kid, const KeyScope.project('p1'));
+
+      final pushed = <Map<String, Object?>>[];
+      final moveOp = await codec.encode(
+        Operation.set(id: 'o-move', entity: 'task', entityId: 't1', field: 'project_id', value: 'p1', ts: const Hlc(20, 0, node)),
+        projScope,
+        ring,
+      );
+      final memberOps = [
+        for (final f in {'project_id': 'p1', 'user_id': userId, 'state': 'active', 'role': 'owner'}.entries)
+          {
+            'id': 'm-${f.key}',
+            'entity': 'project_member',
+            'entity_id': 'pm-1',
+            'scope': null,
+            'op': 'set',
+            'field': f.key,
+            'value': f.value,
+            'ts': const Hlc(15, 0, node).toJson(),
+          },
+      ];
+
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') {
+            final since = int.parse(req.url.queryParameters['since'] ?? '0');
+            return _jsonRes({
+              'cursor': 2,
+              'operations': since < 2 ? [...memberOps, moveOp] : <Object?>[],
+            });
+          }
+          if (req.url.path == '/sync/push') {
+            final body = jsonDecode(req.body) as Map;
+            pushed.addAll((body['operations'] as List).cast<Map<String, Object?>>());
+            return _jsonRes({'cursor': 3, 'applied': pushed.length});
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Task', 'notes': 'Offline note'}),
+        };
+      final state = SyncState(userId: userId, node: node)
+        ..cursor = 1
+        ..baseline = {
+          't1': MappedEntity('task', {'title': 'Task', 'notes': ''}),
+        };
+      state.entities['t1'] = SyncedEntity('task')
+        ..lww.set('title', 'Task', const Hlc(10, 0, node))
+        ..lww.set('notes', '', const Hlc(10, 0, node));
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(pushed, hasLength(1));
+      expect(pushed.single['scope'], 'p1');
+    });
+
+    test('SY-S-14: tombstoned project_member drops queued left-project ops and prunes locked ops', () async {
+      final dek = generateKey();
+      final ring = Keyring(dek: dek);
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') {
+            final since = int.parse(req.url.queryParameters['since'] ?? '0');
+            return _jsonRes({
+              'cursor': 2,
+              'operations': since < 2
+                  ? [
+                      {
+                        'id': 'del-pm',
+                        'entity': 'project_member',
+                        'entity_id': 'pm-1',
+                        'scope': null,
+                        'op': 'delete',
+                        'ts': const Hlc(50, 0, node).toJson(),
+                      },
+                    ]
+                  : <Object?>[],
+            });
+          }
+          if (req.url.path == '/sync/snapshot') return _jsonRes({'cursor': 2, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Queued offline', 'project_id': 'p1'}),
+        };
+      final state = SyncState(userId: userId, node: node)..cursor = 1;
+      state.entities['pm-1'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', const Hlc(1, 0, node))
+        ..lww.set('user_id', userId, const Hlc(1, 0, node))
+        ..lww.set('state', 'active', const Hlc(1, 0, node));
+      state.locked.add({
+        'id': 'lk-1',
+        'entity': 'todo.sealed',
+        'entity_id': 't-other',
+        'scope': 'p1',
+        'op': 'set',
+        'field': '00' * 16,
+        'value': {'__enc': 3, 'kid': 'k1', 'iv': 'aa', 'ct': 'bb'},
+        'ts': const Hlc(10, 0, node).toJson(),
+      });
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 100);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(engine.pending, 0);
+      expect(state.leftDiscarded, greaterThan(0));
+      expect(state.rejected, isEmpty);
+      expect(engine.locked, 0);
+      expect(host.data.containsKey('t1'), isFalse);
+    });
+
+    test('invite delivers retired keys and deliverMissingKeys delivers only to pinned members', () async {
+      final ownerDek = generateKey();
+      final ownerKp = await generateUserKeypair();
+      final ownerSigning = randomBytes(32);
+      final guestKp = await generateUserKeypair();
+      final unpinnedKp = await generateUserKeypair();
+      final k1 = generateKey(), k1Id = projectKeyId(k1);
+      final k2 = generateKey(), k2Id = projectKeyId(k2);
+      final delivered = <(String, String)>[];
+
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/users/public-key') {
+            return _jsonRes({'user_id': 'guest', 'public_key': guestKp.publicKey});
+          }
+          if (req.url.path == '/project-keys') {
+            return _jsonRes({
+              'keys': <Object?>[],
+              'canonical': {'p1': k2Id},
+              'retired': {
+                'p1': [k1Id],
+              },
+            });
+          }
+          if (req.method == 'POST' && req.url.path == '/projects/p1/members') {
+            return _jsonRes({'user_id': 'guest', 'role': 'editor', 'state': 'pending'});
+          }
+          if (req.method == 'PUT' && req.url.path.startsWith('/projects/p1/member-keys/')) {
+            final uid = req.url.pathSegments.last;
+            final body = jsonDecode(req.body) as Map;
+            delivered.add((uid, body['key_id'] as String));
+            return _jsonRes({'ok': true});
+          }
+          if (req.url.path == '/project-keys/missing') {
+            return _jsonRes([
+              {'project_id': 'p1', 'user_id': 'guest', 'key_id': k1Id, 'public_key': guestKp.publicKey},
+              {'project_id': 'p1', 'user_id': 'unpinned', 'key_id': k1Id, 'public_key': unpinnedKp.publicKey},
+            ]);
+          }
+          if (req.url.path == '/sync/pull') return _jsonRes({'cursor': 1, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/push') return _jsonRes({'cursor': 1, 'applied': 0});
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+
+      final ring = Keyring(dek: ownerDek, privateKey: ownerKp.secretKey, publicKey: ownerKp.publicKey, signingKey: ownerSigning)
+        ..addProjectKey('p1', k1Id, k1)
+        ..addProjectKey('p1', k2Id, k2)
+        ..setCanonical('p1', k2Id);
+      final state = SyncState(userId: userId, node: node)..cursor = 1;
+      state.entities['pm-owner'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', const Hlc(1, 0, node))
+        ..lww.set('user_id', userId, const Hlc(1, 0, node))
+        ..lww.set('state', 'active', const Hlc(1, 0, node))
+        ..lww.set('role', 'owner', const Hlc(1, 0, node));
+      final engine = SyncEngine(host: _MemHost(), api: api, keyring: ring, state: state, policy: policy);
+      engine.writeTrust('minted:p1', k2Id);
+      final session = AccountSession(
+        server: 'https://example.test',
+        userId: userId,
+        email: 'owner@test',
+        displayName: 'Owner',
+        deviceId: node,
+        accessToken: 't',
+        refreshToken: 'r',
+        dek: ownerDek,
+        privateKey: ownerKp.secretKey,
+        publicKey: ownerKp.publicKey,
+        signingKey: ownerSigning,
+      );
+      final sharing = SharingService(api: api, engine: engine, session: session);
+
+      await sharing.invite('p1', 'guest@test', 'editor');
+      expect(delivered, containsAll([('guest', k2Id), ('guest', k1Id)]));
+
+      delivered.clear();
+      final sent = await sharing.deliverMissingKeys();
+      expect(sent, 1);
+      expect(delivered, [('guest', k1Id)]);
+    });
+  });
 }

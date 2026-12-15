@@ -303,9 +303,12 @@ class SyncEngine with Listeners {
     exists: (k, id) => state.entities.containsKey(id),
   );
 
-  /// Re-writes [id]'s readable fields at the next stamp up (so each beats exactly the value it
-  /// repeats), sealed with the key of the scope it has now. Skips what someone else wrote.
-  int _rewrite(String id, {Set<String> skipFields = const {}}) {
+  /// Re-writes [id]'s readable fields, sealed with the key of the scope it has now. With
+  /// [freshClock] false (first-time share), stamps at `successorHlc` so concurrent offline edits
+  /// still win; with [freshClock] true (moving across scopes), stamps from the current clock so
+  /// the moved entity beats any older revocation tombstone a collaborator holds from a project
+  /// they previously left. Skips what someone else wrote.
+  int _rewrite(String id, {Set<String> skipFields = const {}, bool freshClock = false}) {
     final e = state.entities[id];
     final kind = e?.kind;
     if (e == null || kind == null || e.lww.deleted) return 0;
@@ -317,7 +320,7 @@ class SyncEngine with Listeners {
     for (final f in [...e.lww.fields.entries]) {
       if (deleted != null && !(f.value.ts > deleted)) continue;
       if (skipFields.contains(f.key) || FieldEnvelope.tryParse(f.value.value) != null) continue;
-      final ts = successorHlc(f.value.ts);
+      final ts = freshClock ? _tick() : successorHlc(f.value.ts);
       e.lww.set(f.key, f.value.value, ts);
       state.outbox.add(Operation.set(id: _uuid(), entity: kind, entityId: id, field: f.key, value: f.value.value, ts: ts));
       n++;
@@ -338,7 +341,7 @@ class SyncEngine with Listeners {
 
   /// SH-3: after [id] moved scope, it and everything taking its scope from it, recursively.
   int _rescopeTree(String id, Set<String> fresh, [int depth = 0]) {
-    var n = _rewrite(id, skipFields: fresh);
+    var n = _rewrite(id, skipFields: fresh, freshClock: true);
     if (depth > 16) return n;
     final kind = state.entities[id]?.kind;
     for (final e in state.entities.entries) {
@@ -448,6 +451,9 @@ class SyncEngine with Listeners {
     return changed;
   }
 
+  /// Fields that won during [_apply] while sealed under a project scope: (entityId, field, wireScope).
+  final _foreignScopedWins = <(String, String, String)>[];
+
   /// Merges decoded remote ops; true when any won.
   bool _apply(List<Operation> ops, {Map<String, SyncedEntity>? entities, HlcClock? clock}) {
     final target = entities ?? state.entities;
@@ -473,10 +479,48 @@ class SyncEngine with Listeners {
           changed |= ent.lww.delete(op.ts);
         }
       } else {
-        changed |= ent.lww.set(op.field!, op.value, op.ts);
+        final won = ent.lww.set(op.field!, op.value, op.ts);
+        if (won && live && op.scope != null) {
+          _foreignScopedWins.add((op.entityId, op.field!, op.scope!));
+        }
+        changed |= won;
       }
     }
     return changed;
+  }
+
+  /// Re-seals any straggler field that arrived under a former shared project's key onto an entity
+  /// that has since moved to personal scope, so every device of this account can still read it
+  /// after leaving that project.
+  void _resealPersonalStragglers() {
+    if (_foreignScopedWins.isEmpty) return;
+    final left = _leftProjects();
+    final seen = <(String, String)>{};
+    for (final (id, field, opScope) in _foreignScopedWins) {
+      if (!seen.add((id, field))) continue;
+      final ent = state.entities[id];
+      final kind = ent?.kind;
+      if (ent == null || kind == null || ent.lww.deleted || kind == 'project_member' || id == keyTrustId) continue;
+      final scope = _scopeOf(kind, id);
+      if (scope == 'project:$opScope') continue; // still in the same project, never re-seal
+      final isPersonal =
+          scope == 'personal' ||
+          (scope.startsWith('project:') &&
+              !_sharedProject(scope.substring(8)) &&
+              !left.contains(scope.substring(8)) &&
+              state.entities[scope.substring(8)]?.lww.deleted == false);
+      if (!isPersonal) continue;
+      final fv = ent.lww.fields[field];
+      if (fv == null) continue;
+      if (ent.lww.deletedAt != null && !(fv.ts > ent.lww.deletedAt!)) continue;
+      if (FieldEnvelope.tryParse(fv.value) != null) continue;
+      final actor = policy.actorFieldOf(kind);
+      if (actor != null && ent.lww.visible[actor] != null && ent.lww.visible[actor] != state.userId) continue;
+      final ts = successorHlc(fv.ts);
+      ent.lww.set(field, fv.value, ts);
+      state.outbox.add(Operation.set(id: _uuid(), entity: kind, entityId: id, field: field, value: fv.value, ts: ts));
+    }
+    _foreignScopedWins.clear();
   }
 
   /// SY-S-5: rebuilds the app's data from the merged state when what it shows differs.
@@ -692,35 +736,102 @@ class SyncEngine with Listeners {
   }
 
   /// This account's memberships: project id → whether it is active.
+  /// Reads `user_id` and `project_id` from `lww.fields` (not `visible`) so tombstoned
+  /// `project_member` rows written when leaving or being removed still register as left (SY-S-14).
   Map<String, bool> _memberships() {
     final out = <String, bool>{};
     for (final e in state.entities.values) {
       if (e.kind != 'project_member') continue;
-      final f = e.lww.visible;
-      if (f['user_id'] != state.userId) continue;
-      final pid = f['project_id'];
+      if (e.lww.fields['user_id']?.value != state.userId) continue;
+      final pid = e.lww.fields['project_id']?.value;
       if (pid is! String) continue;
-      final active = !e.lww.deleted && f['state'] == 'active';
+      final active = !e.lww.deleted && e.lww.visible['state'] == 'active';
       out[pid] = (out[pid] ?? false) || active;
     }
     return out;
   }
 
-  /// SY-S-14: projects this account was a member of and is no longer.
-  Set<String> _leftProjects() => {
-    for (final m in _memberships().entries)
-      if (!m.value) m.key,
-  };
+  /// SY-S-14: projects this account was a member of and is no longer. Includes both tombstoned or
+  /// inactive `project_member` rows and accepted invites (`accepted:<pid>` in `keyTrustId`) that
+  /// no longer have an active membership row (so a 410 snapshot purge or restart never misclassifies
+  /// a left shared project as personal).
+  Set<String> _leftProjects() {
+    final mems = _memberships();
+    final left = <String>{
+      for (final m in mems.entries)
+        if (!m.value) m.key,
+    };
+    if (state.cursor > 0) {
+      for (final e in trustFields.entries) {
+        if (e.key.startsWith('accepted:') && e.value == true) {
+          final pid = e.key.substring(9);
+          if (mems[pid] != true) left.add(pid);
+        }
+      }
+    }
+    return left;
+  }
 
-  /// SY-S-14: drops the queued changes to projects this account left; how many.
+  /// Whether [kind]/[id] links through a parent entity that was revoked/tombstoned to an empty
+  /// shell (e.g. a comment created offline on a task in a project this account left before a 410
+  /// snapshot compacted the task's fields away).
+  bool _orphanedByTombstone(String kind, String id, [int depth = 0]) {
+    if (depth > 8) return false;
+    final links = policy.scopeLinksOf(kind);
+    if (links == null) return false;
+    final ent = state.entities[id];
+    if (ent == null) return false;
+    for (final l in links) {
+      final target = ent.lww.fields[l.field]?.value;
+      if (target is! String || target.isEmpty) continue;
+      final parent = state.entities[target];
+      if (parent != null && parent.lww.deleted && parent.lww.fields.isEmpty) return true;
+      if (l.kind != null && _orphanedByTombstone(l.kind!, target, depth + 1)) return true;
+      return false;
+    }
+    return false;
+  }
+
+  /// SY-S-14: drops the queued changes to projects this account left (or children whose parent was
+  /// revoked to an empty tombstone); how many.
   int _dropLeft() {
     final left = _leftProjects();
-    if (left.isEmpty) return 0;
     final before = state.outbox.length;
-    state.outbox.removeWhere((op) => left.contains(_projectOf(op.entity, op.entityId)));
+    state.outbox.removeWhere((op) => left.contains(_projectOf(op.entity, op.entityId)) || _orphanedByTombstone(op.entity, op.entityId));
     final n = before - state.outbox.length;
-    state.leftDiscarded += n;
+    if (n > 0) {
+      state.leftDiscarded += n;
+      _undo = true;
+      state.resetPending = true;
+    }
     return n;
+  }
+
+  /// Removes locked ops that can never become visible or opened: those scoped to a project this
+  /// account left/was removed from, or whose entity already holds a tombstone at or above the op.
+  void _pruneLocked() {
+    if (state.locked.isEmpty) return;
+    final left = _leftProjects();
+    state.locked.removeWhere((o) {
+      final scope = o['scope'];
+      if (scope is String && left.contains(scope)) return true;
+      final eid = o['entity_id'];
+      final tsRaw = o['ts'];
+      if (eid is String && tsRaw is Map) {
+        final ent = state.entities[eid];
+        if (ent != null) {
+          final opTs = Hlc.fromJson(tsRaw);
+          final del = ent.lww.deletedAt;
+          if (del != null && !(opTs > del)) return true;
+          for (final pd in ent.pendingDeletes) {
+            if (pd.access != 'contribute' && (pd.scope == null || pd.scope == scope) && !(opTs > pd.ts)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    });
   }
 
   /// SY-U-5: the shared projects this account is an active, non-owner member of whose key has not
@@ -983,6 +1094,12 @@ class SyncEngine with Listeners {
     phase = SyncPhase.syncing;
     notifyListeners();
     try {
+      // SY-S-4 / SY-U-1: diff and persist local edits BEFORE any network call (when not resetting),
+      // so offline edits enter the outbox immediately with their original HLC stamps.
+      if (!state.resetPending) {
+        diffLocal();
+        await save?.call(state);
+      }
       await beforeRound?.call();
       final initial = state.cursor == 0;
       var revived = false;
@@ -990,32 +1107,40 @@ class SyncEngine with Listeners {
       if (!initial && !state.resetPending && hydrateKeys != null && await hydrateKeys!()) {
         revived = await reviveLocked();
       }
-      // C11: while resetPending is true, skip local diff and push until the snapshot completes cleanly.
-      if (!state.resetPending) {
-        diffLocal();
-        await save?.call(state);
-        await _push();
-      }
       final reset = state.resetPending;
       final members = _membersSignature();
       var changed = await _pull() || reset || revived;
-      _undo = false; // the pull above rebuilt from a snapshot without the refused ops
+      _undo = false; // the pull above rebuilt from a snapshot without previously refused ops
       if (hydrateKeys != null && (initial || reset || _membersSignature() != members)) {
         final hydrated = await hydrateKeys!();
         if (hydrated || initial || reset) changed |= await reviveLocked();
       }
-      diffLocal(); // edits made while the network was busy
+      if (_dropLeft() > 0) {
+        // SY-S-14: rebuild without discarded local edits to left projects before pushing.
+        await _pull();
+        changed = true;
+        _undo = false;
+      }
+      _pruneLocked();
+      _resealPersonalStragglers();
+      diffLocal(); // edits made while the network was busy (or attachments released by beforeRound)
       if (changed) _rebuild();
       await save?.call(state);
       if (state.outbox.isNotEmpty) await _push();
       if (_undo) {
-        // SY-S-13: an op refused after the pull is undone now, not a round later.
+        // SY-S-13 / SY-S-14: an op refused or dropped after the pull is undone now, not a round later.
         await _pull();
         _rebuild();
         await save?.call(state);
       }
       _undo = false;
-      if (_dropLeft() > 0) await save?.call(state);
+      if (_dropLeft() > 0) {
+        await _pull();
+        _rebuild();
+        await save?.call(state);
+      }
+      _undo = false;
+      _pruneLocked();
       await migrateLegacy();
       phase = SyncPhase.idle;
       lastError = null;

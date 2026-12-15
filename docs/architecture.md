@@ -897,8 +897,34 @@ with `POST /projects/:id/key-rotation`.
 
 The new key becomes canonical and every older key is retired. Members keep retired keys to read
 what was written under them, since values are not re-encrypted. Owners also deliver retired keys
-to members who join later. Clients never make a retired key canonical again. A request made while
-another is outstanding only raises a counter, so the owner that serves it rotates once for both.
+to members who join later (on invite and via `GET /project-keys/missing`). Clients never make a
+retired key canonical again. A request made while another is outstanding only raises a counter,
+so the owner that serves it rotates once for both.
+
+#### Client sync round ordering, rescoping and pruning
+
+Each sync round in `SyncEngine` follows this order:
+
+1. **Local diff first.** When no snapshot reset is pending, local edits are diffed into the
+   outbox and persisted before any network request (including key hydration), so offline edits
+   keep their original HLC stamps and count as pending immediately.
+2. **Pull before push.** Pulling before pushing brings in remote scope moves, membership changes,
+   revocations and rotated keys first, so queued outbox ops are sealed under each entity's
+   current scope (preventing an offline device from pushing a stale `scope: null` edit that the
+   server would read as moving a shared entity back to personal) and queued ops for left or
+   removed projects are dropped before upload.
+3. **Rescoping timestamps.** First-time sharing (`rescopeProject`) re-writes unchanged fields at
+   `successorHlc` so concurrent offline edits still win. Moving an entity across scopes stamps
+   its re-written fields from the current clock so they beat any earlier revocation tombstone a
+   collaborator may hold from a project they previously left. If a straggler field sealed under a
+   former shared project's key later arrives for an entity whose merged scope is personal, the
+   client re-seals that field under the personal DEK so every device of the account can still
+   read it after leaving the project.
+4. **Left-project and locked-op pruning.** Membership checks read `user_id` and `project_id` from
+   the underlying LWW fields (including tombstoned `project_member` rows the server writes on
+   leave/removal) so queued ops for left projects are discarded and undone from a snapshot.
+   Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
+   the op's timestamp are pruned rather than kept indefinitely.
 
 ### Key trust
 

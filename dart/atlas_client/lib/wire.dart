@@ -24,9 +24,9 @@ class Operation {
     required String this.field,
     required this.value,
     required this.ts,
+    this.scope,
   }) : isDelete = false,
-       access = null,
-       scope = null;
+       access = null;
   const Operation.delete({required this.id, required this.entity, required this.entityId, required this.ts, this.access, this.scope})
     : isDelete = true,
       field = null,
@@ -239,7 +239,7 @@ class WireCodec {
           continue;
         }
         pageKinds[entityId] = publicKind;
-        out.add(Operation.set(id: id, entity: publicKind, entityId: entityId, field: field, value: w['value'], ts: ts));
+        out.add(Operation.set(id: id, entity: publicKind, entityId: entityId, field: field, value: w['value'], ts: ts, scope: scope));
         continue;
       }
       final env = FieldEnvelope.tryParse(w['value']);
@@ -295,7 +295,9 @@ class WireCodec {
         continue;
       }
       pageKinds[entityId] = opened.kind;
-      out.add(Operation.set(id: id, entity: opened.kind, entityId: entityId, field: opened.field, value: opened.value, ts: ts));
+      out.add(
+        Operation.set(id: id, entity: opened.kind, entityId: entityId, field: opened.field, value: opened.value, ts: ts, scope: scope),
+      );
     }
     if (legacyRows.isNotEmpty) {
       // A DEK-sealed `legacy_migrated` anywhere in the page closes the gate for all of it.
