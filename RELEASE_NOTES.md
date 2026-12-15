@@ -1,4 +1,4 @@
-## v0.2.0-rc.9
+## v0.2.0-rc.10
 
 ### Fixes
-- Harden offline queueing, scope moves, key backfill, and left-project pruning
+- Handle mismatched-scope reseal, project revocation tracking, and rejected-parent orphans
