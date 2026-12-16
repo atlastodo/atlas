@@ -1155,6 +1155,83 @@ void main() {
       expect(host.data.containsKey('t1'), isFalse);
     });
 
+    test('SY-S-13: a refused edit undone keeps the comment it held back and an edit made meanwhile, in one round', () async {
+      final pek = generateKey();
+      final kid = projectKeyId(pek);
+      final ring = Keyring(dek: generateKey())
+        ..addProjectKey('p1', kid, pek)
+        ..setCanonical('p1', kid);
+      const srvTs = Hlc(1, 0, 'srv');
+      final codec = WireCodec(policy);
+      final key = ScopeKey(pek, kid, const KeyScope.project('p1'));
+      final serverOps = [
+        for (final f in {'title': 'Plan', 'project_id': 'p1'}.entries)
+          await codec.encode(
+            Operation.set(id: 's-${f.key}', entity: 'task', entityId: 't1', field: f.key, value: f.value, ts: srvTs),
+            key,
+            ring,
+          ),
+        for (final f in {'project_id': 'p1', 'user_id': userId, 'role': 'commenter', 'state': 'active'}.entries)
+          {
+            'id': 'pm-${f.key}',
+            'entity': 'project_member',
+            'entity_id': 'pm-1',
+            'scope': null,
+            'op': 'set',
+            'field': f.key,
+            'value': f.value,
+            'ts': srvTs.toJson(),
+          },
+      ];
+      final host = _MemHost()
+        ..data = {
+          't1': MappedEntity('task', {'title': 'Refused title', 'project_id': 'p1'}),
+          'c1': MappedEntity('comment', {'task_id': 't1', 'body': 'Still watching', 'author_id': userId}),
+        };
+      final pushed = <String>{};
+      final api = AtlasApi(
+        'https://example.test',
+        client: MockClient((req) async {
+          if (req.url.path == '/sync/pull') return _jsonRes({'cursor': 2, 'operations': <Object?>[]});
+          if (req.url.path == '/sync/snapshot') {
+            host.data['l1'] = MappedEntity('label', {'name': 'typed while it loaded'});
+            return _jsonRes({'cursor': 2, 'operations': serverOps});
+          }
+          if (req.url.path == '/sync/push') {
+            final ops = (jsonDecode(req.body)['operations'] as List).cast<Map<String, Object?>>();
+            if (ops.any((o) => o['entity_id'] == 't1')) return _jsonRes({'error': 'requires editor role on this project'}, 403);
+            pushed.addAll(ops.map((o) => o['entity_id'] as String));
+            return _jsonRes({'cursor': 2, 'applied': ops.length});
+          }
+          if (req.url.path == '/sync/legacy/keys') return _jsonRes({'error': 'not found'}, 404);
+          return _jsonRes({});
+        }),
+      );
+      final state = SyncState(userId: userId, node: node)..cursor = 2;
+      state.entities['t1'] = SyncedEntity('task')
+        ..lww.set('title', 'Plan', srvTs)
+        ..lww.set('project_id', 'p1', srvTs);
+      state.entities['pm-1'] = SyncedEntity('project_member')
+        ..lww.set('project_id', 'p1', srvTs)
+        ..lww.set('user_id', userId, srvTs)
+        ..lww.set('role', 'commenter', srvTs)
+        ..lww.set('state', 'active', srvTs);
+      state.baseline = {
+        't1': MappedEntity('task', {'title': 'Plan', 'project_id': 'p1'}),
+      };
+
+      final engine = SyncEngine(host: host, api: api, keyring: ring, state: state, policy: policy, clockMs: () => 50);
+      await engine.sync();
+
+      expect(engine.phase, SyncPhase.idle);
+      expect(engine.pending, 0);
+      expect(pushed, {'c1', 'l1'});
+      expect(host.data['t1']!.fields['title'], 'Plan');
+      expect(host.data['c1']!.fields['body'], 'Still watching');
+      expect(host.data['l1']!.fields['name'], 'typed while it loaded');
+      expect(state.rejected.single.entityId, 't1');
+    });
+
     test('SY-S-13: rejected new task drops its queued child activity instead of sticking in outbox', () async {
       final dek = generateKey();
       final pek = generateKey();

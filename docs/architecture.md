@@ -930,7 +930,10 @@ Each sync round in `SyncEngine` follows this order:
    scope; queued child ops whose parent is tombstoned or unmappable are dropped as well. During
    push, parent entities go before scope-linked child entities, and any child op linking to an
    entity refused for good in the same push is deferred until after the undo snapshot so a
-   rejected scope move cannot leak a child op into the wrong scope.
+   rejected scope move cannot leak a child op into the wrong scope. What was deferred and is
+   still valid (its parent is there after the undo) goes out in the same round, so a commenter's
+   comment is not held back by an edit the server refused. Edits made while the undo snapshot
+   loads are diffed before the app's data is rebuilt, so the undo never takes them with it.
    Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
    the op's timestamp are pruned rather than kept indefinitely.
 

@@ -1260,19 +1260,24 @@ class SyncEngine with Listeners {
       if (changed) _rebuild();
       await save?.call(state);
       if (state.outbox.isNotEmpty) await _push();
-      if (_undo) {
+      while (_undo) {
         // SY-S-13 / SY-S-14: an op refused or dropped after the pull is undone now, not a round later.
+        _undo = false;
         await _pull();
         if (_dropRejectedOrphans() > 0) {
           state.resetPending = true;
           await _pull();
         }
+        diffLocal(); // edits made while the snapshot loaded
         _rebuild();
         await save?.call(state);
+        // What the refused op held back goes out now. Each pass that comes back here took at least
+        // one op out of the queue, so this ends.
+        if (state.outbox.isNotEmpty) await _push();
       }
-      _undo = false;
       if (_dropLeft() > 0) {
         await _pull();
+        diffLocal();
         _rebuild();
         await save?.call(state);
       }
