@@ -1,4 +1,4 @@
-## v0.2.0-rc.10
+## v0.2.0-rc.11
 
 ### Fixes
-- Handle mismatched-scope reseal, project revocation tracking, and rejected-parent orphans
+- Send changes held back by a refused edit in the same round
