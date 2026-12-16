@@ -12,7 +12,7 @@ is released, you are credited in the release notes and the advisory if you want 
 
 ### What happens next
 
-Atlas Todo has one maintainer, who reads every report.
+Atlas has one maintainer, who reads every report.
 
 - **Within 7 days:** an acknowledgement in the advisory.
 - **Within 14 days:** an assessment: whether it is a vulnerability, how severe (CVSS), and a plan.
@@ -26,14 +26,14 @@ Atlas Todo has one maintainer, who reads every report.
 
 ## Supported versions
 
-Atlas Todo is pre-1.0. Only the latest release gets security fixes. Please check that the
+Atlas is pre-1.0. Only the latest release gets security fixes. Please check that the
 problem exists in the latest release (or on `main`) before you report it.
 
 The design and the code have not had an independent security audit.
 
 ## Verifying a release
 
-Release files (the package tarballs) and the container image carry GitHub build provenance
+Release files (the core archives) and the container image carry GitHub build provenance
 attestations, which show they were built by this repository's release workflow from the tagged
 commit. The apps' files (APK, AAB, desktop tarball, web tarball and the apps' CLIs:
 `atlas-todo`, `atlas-journal`, `atlas-vault`, `secretspec-provider-atlas`) are released and
@@ -42,7 +42,7 @@ SecretSpec provider here:
 
 ```sh
 gh attestation verify oci://ghcr.io/atlastodo/atlas:X.Y.Z --repo atlastodo/atlas
-gh attestation verify atlastodo-sdk-X.Y.Z.tgz --repo atlastodo/atlas
+gh attestation verify atlas-core-X.Y.Z-linux-x86_64.tar.gz --repo atlastodo/atlas
 gh attestation verify atlas-todo-X.Y.Z.apk --repo atlastodo/atlas-todo
 gh attestation verify atlas-vault-X.Y.Z-x86_64-unknown-linux-musl --repo atlastodo/atlas-vault
 ```
@@ -60,17 +60,17 @@ released between the rename and the split with `atlastodo/atlas`. Each release a
 
 - The server (`crates/atlas-server`): authentication and sessions, key distribution, sync,
   attachments and the admin API.
-- The client core: local stores, the sync client and the encryption (`packages/client-core`,
-  `crates/atlas-client`).
-- The apps (`apps/mobile`, `apps/electron` in
+- The client core: local stores, the sync client and the encryption (`crates/atlas-client`,
+  `crates/atlas-bridge`, `dart/`).
+- The apps (the Flutter app in
   [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo)): report them there, or here if
   you are not sure which side a problem is on.
 - The container image and compose setup (`docker/`, `compose.yaml`).
 
 ## Threat model
 
-Atlas Todo assumes the server may be curious. An operator, or someone who stole a database dump,
-should not be able to read your tasks. It does not assume the server is fully hostile; see
+Atlas assumes the server may be curious. An operator, or someone who stole a database dump,
+should not be able to read your data. It does not assume the server is fully hostile; see
 [Known limitations](#known-limitations).
 
 How the cryptography works is in [docs/architecture.md](./docs/architecture.md#end-to-end-encryption).
@@ -79,10 +79,10 @@ This page lists what it protects.
 ### What the server cannot see
 
 - Every field value is encrypted on the device with AES-256-GCM before it syncs, except an
-  attachment's two blob addresses (below). That covers titles, notes, dates, priorities,
-  recurrence, project, section and label names, comments, reminders, saved filters,
-  preferences, focus sessions and habits, and also which project a task is in, which task a
-  comment, activity or attachment belongs to, and who a task is assigned to.
+  attachment's two blob addresses (below). That covers everything an app stores (in Atlas Todo:
+  titles, notes, dates, priorities, recurrence, names, comments, reminders, filters, preferences,
+  focus sessions and habits), and also the links between items: which project an item is in, which
+  item another belongs to, and who it is assigned to.
 - What kind of item a change is about, and which field it changes: the server sees a todo item
   as a sealed entity of a project or of nobody, and a field as an opaque tag that differs per
   item ([decision 0006](./docs/decisions/0006-opaque-sync-metadata.md)).
@@ -177,7 +177,7 @@ you first saw them.
 
 ### API tokens
 
-An API token (Settings → API tokens) holds a key that opens your account's DEK, so whoever
+An API token (made in an app, e.g. Atlas Todo's Settings → API tokens) holds a key that opens your account's DEK, so whoever
 holds it can read and change everything you can, as plaintext, on their own machine. The server
 still cannot. It stores only a hash of the token's auth value and the keys wrapped under a secret
 it never receives.
@@ -237,8 +237,8 @@ instead of a password. Details in [docs/architecture.md](./docs/architecture.md#
   the device, so the server holds a passkey's public key and a wrapped root it cannot open.
   Passkeys without PRF are refused.
 - A passkey-only account has no password at all. Its recovery phrase is the fallback, and a
-  recovery sets a password. Where passkeys do not work (iOS and the desktop app today), such an
-  account cannot sign in.
+  recovery sets a password. Where an app offers no passkeys (Atlas Todo's Linux desktop app), such
+  an account cannot sign in.
 - Actions that need your password (changing it, a new recovery phrase, deleting the account,
   adding or removing a passkey) take a fresh passkey confirmation instead: a single-use proof that
   expires after five minutes. A session opened with an API token cannot reach any passkey route.
@@ -252,9 +252,12 @@ instead of a password. Details in [docs/architecture.md](./docs/architecture.md#
 
 Installs from before the first public release migrate automatically. The first sync of the updated
 app rewrites old-format values in the current bound format and records the key trust baseline from
-the keys the device holds; the next password sign-in moves a PBKDF2 account to Argon2id. Until that finishes, the server could
-move an old-format value between fields under the same key, and a PBKDF2 login hash is cheaper to
-brute-force. Fresh installs are not affected.
+the keys the device holds. Until that finishes, the server could move an old-format value between
+fields under the same key. Fresh installs are not affected.
+
+Since 0.2 the clients refuse to sign in to an account still on the old PBKDF2 password scheme, and
+to any server that names it, so a hostile server cannot downgrade a sign-in to the cheaper hash. A
+0.1 client moves such an account to Argon2id at its next sign-in.
 
 ### Known limitations
 
@@ -275,26 +278,16 @@ brute-force. Fresh installs are not affected.
 - The web app is served by the server. Whoever controls the server controls the JavaScript the
   browser runs and could steal keys from web users. The Android and desktop apps bundle their
   own code.
-- Android builds with Expo Updates enabled fetch JavaScript updates from the Expo project named
-  by `ATLAS_EAS_PROJECT_ID`. Builds made with `ATLAS_EAS_PROJECT_ID=none` never do.
 - Metadata is visible: when you are active, how many items you have, how many fields each item
   has, how often each changes, and which shared project each item is in.
 - The server no longer checks that a task's assignee is a member of its project; the apps show
   only members.
-- The app does not encrypt data on your devices. Each client keeps synced data unencrypted in its
-  local database (SQLite on Android and iOS, IndexedDB in the browser and desktop app) and
-  relies on the app sandbox and device encryption. Signing out deletes the database, after
-  warning about unsynced changes, and deleting the account always does. The Android app opts out
-  of Android backup, so that database is never copied to a cloud or adb backup.
-- In the browser, session tokens are in `localStorage` and the unlocked keys are wrapped under a
-  non-extractable WebCrypto key in IndexedDB. A copy of the profile yields the keys, and an XSS
-  bug can unwrap them while the page is open. The desktop app wraps the keys with the OS key
-  store through Electron's `safeStorage`, so a copy of the profile alone does not open them, but
-  other programs running as you may. On Linux without a keyring it falls back to the browser's
-  wrap. See [the architecture notes](./docs/architecture.md#key-storage-on-the-client).
-- The recovery phrase on the clipboard is marked sensitive on Android and cleared after a
-  minute, but clipboard managers, iOS Universal Clipboard and keyboards that ignore the flag may
-  keep a copy. Writing the phrase down is safer.
+- Data on a device is the app's to protect. The client core keeps synced data decrypted in the
+  app's local store and the unlocked keys wherever the app puts them, which relies on the app's
+  own sealing, the app sandbox and device encryption. Each app's SECURITY.md says how it stores data, the
+  session and the keys, and how it handles the recovery phrase on screen and on the clipboard
+  ([Atlas Todo's](https://github.com/atlastodo/atlas-todo/blob/main/SECURITY.md)). See also
+  [the architecture notes](./docs/architecture.md#key-storage-on-the-client).
 - A password change re-wraps the data key and does not rotate it.
 - The salt lookup names an account's KDF, so for PBKDF2 accounts it also shows that the account
   exists.

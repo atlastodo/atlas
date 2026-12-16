@@ -273,6 +273,32 @@ impl<'de> Deserialize<'de> for WireKind {
     }
 }
 
+/// Who may write an entity of a shared project, as the app's definition says of its real kind and
+/// every op it pushes carries (`docs/architecture.md`, Access classes). The server reads nothing
+/// else of the kind, so a new kind that members may add to needs no change in core.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// Editors and owners (the default).
+    #[default]
+    Edit,
+    /// Any active member, a commenter included; a commenter only their own (comments, …).
+    Contribute,
+}
+
+impl Access {
+    pub fn is_edit(&self) -> bool {
+        *self == Access::Edit
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Edit => "edit",
+            Access::Contribute => "contribute",
+        }
+    }
+}
+
 /// An op as the server stores and relays it (sync protocol 7): a wire kind, the scope whose key
 /// encrypted it, and a field that is an opaque tag or a public name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,6 +319,10 @@ pub struct WireOperation {
     /// its own). Ignored on push.
     #[serde(default)]
     pub pushed_by: Option<Uuid>,
+    /// The entity's access class. On push, the class the client claims; on delivery, the class the
+    /// server recorded when the entity was first pushed ([`Access`]). Omitted when `edit`.
+    #[serde(default, skip_serializing_if = "Access::is_edit")]
+    pub access: Access,
 }
 
 impl WireOperation {
@@ -315,6 +345,7 @@ impl WireOperation {
             },
             ts,
             pushed_by: None,
+            access: Access::Edit,
         }
     }
 
@@ -327,6 +358,7 @@ impl WireOperation {
             change: Change::Delete,
             ts,
             pushed_by: None,
+            access: Access::Edit,
         }
     }
 }

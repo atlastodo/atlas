@@ -12,7 +12,7 @@ use std::sync::PoisonError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atlas_core::hlc::MAX_COUNTER;
-use atlas_core::{Change, Hlc, Registry, WireKind, WireOperation};
+use atlas_core::{Access, Change, Hlc, Registry, WireKind, WireOperation};
 use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,12 @@ fn is_sealed_envelope(value: &Value) -> bool {
 /// reads the value.
 fn validate_op(op: &WireOperation) -> AppResult<()> {
     let entity = entity_str(op.entity);
+    // Only an entity members share by project can be a contribution (decision 0008).
+    if op.access == Access::Contribute && op.entity != WireKind::TodoSealed {
+        return Err(AppError::BadRequest(format!(
+            "{entity} ops are always of the edit class"
+        )));
+    }
     match op.entity {
         WireKind::Legacy(_) => {
             return Err(AppError::BadRequest(format!(
@@ -448,13 +454,18 @@ async fn project_members<'a>(
 
 /// The minimum role required to push this op onto a shared project.
 ///
-/// A sealed entity (task, section, comment, activity, attachment, …) needs only `Commenter` (any
-/// active member). Editing the project entity's fields needs `Editor`. Deleting or archiving the
+/// A sealed entity needs `Editor`, or `Commenter` (any active member) when its op is of the
+/// `contribute` class, which the app's definition gives such kinds as comments (decision 0008;
+/// whose contribution it is, [`check_contributions`]). Editing the project entity's fields needs
+/// `Editor`. Deleting or archiving the
 /// project is owner-only, so an editor cannot remove it from under its owner: `deleted_at` and
 /// `archived_at` keep their names on the wire for this. Membership changes go through REST.
 fn min_role_for_op(op: &WireOperation) -> Role {
     match op.entity {
-        WireKind::TodoSealed => Role::Commenter,
+        WireKind::TodoSealed => match op.access {
+            Access::Edit => Role::Editor,
+            Access::Contribute => Role::Commenter,
+        },
         WireKind::TodoProject => match &op.change {
             Change::Delete => Role::Owner,
             Change::Set { field, .. } if field == "deleted_at" || field == "archived_at" => {
@@ -648,6 +659,80 @@ fn check_batch(
     Ok((ops, newest))
 }
 
+/// Whose contributions a batch touches (decision 0008): the recorded authors of its `contribute`
+/// entities, which of the rest someone else already holds, and which the batch makes its caller's.
+struct Contributions {
+    /// Recorded authors by (entity, scope key); `None` when the original author was purged.
+    authors: HashMap<(Uuid, Uuid), Option<Uuid>>,
+    /// (entity, project) pairs another account holds.
+    held_by_others: std::collections::HashSet<(Uuid, Uuid)>,
+    /// (entity, scope) records the batch makes its caller's.
+    to_pin: Vec<(Uuid, Option<Uuid>)>,
+}
+
+impl Contributions {
+    async fn load(
+        tx: &mut Transaction<'_, Postgres>,
+        caller: Uuid,
+        ops: &[WireOperation],
+    ) -> AppResult<Self> {
+        let mut ids: Vec<Uuid> = ops
+            .iter()
+            .filter(|op| op.entity == WireKind::TodoSealed && op.access == Access::Contribute)
+            .map(|op| op.entity_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let authors = crate::sync::access::authors(tx, &ids).await?;
+        let held_by_others = crate::sync::access::held_by_others(tx, caller, &ids).await?;
+        Ok(Self {
+            authors,
+            held_by_others,
+            to_pin: Vec::new(),
+        })
+    }
+
+    fn mark(&mut self, op: &WireOperation, caller: Uuid, scope: Option<Uuid>) {
+        let key = crate::sync::access::scope_key(scope, caller);
+        let entry = (op.entity_id, scope);
+        if !self.authors.contains_key(&(op.entity_id, key)) && !self.to_pin.contains(&entry) {
+            self.to_pin.push(entry);
+        }
+    }
+
+    /// A `contribute` op in project `pid`: a commenter writes only their own; an editor or owner
+    /// any, and claims one that has no record there. Only `pid`'s record and holders count, so an
+    /// entity of the same id elsewhere is out of reach.
+    fn check(
+        &mut self,
+        op: &WireOperation,
+        caller: Uuid,
+        pid: Uuid,
+        members: &ProjectMembers,
+    ) -> AppResult<()> {
+        if op.entity != WireKind::TodoSealed || op.access != Access::Contribute {
+            return Ok(());
+        }
+        let someone_elses = match self.authors.get(&(op.entity_id, pid)) {
+            Some(author) => *author != Some(caller),
+            None => self.held_by_others.contains(&(op.entity_id, pid)),
+        };
+        if someone_elses && members.is_shared() {
+            members.require_role(caller, Role::Editor)?;
+        }
+        self.mark(op, caller, Some(pid));
+        Ok(())
+    }
+
+    /// A `contribute` op under the account's own key: recorded as the caller's own, which only
+    /// the caller's partition ever reads.
+    fn check_personal(&mut self, op: &WireOperation, caller: Uuid) {
+        if op.entity == WireKind::TodoSealed && op.access == Access::Contribute {
+            self.mark(op, caller, None);
+        }
+    }
+}
+
 /// Where a batch goes beyond the caller's own partition, as [`authorize`] resolved it.
 struct FanOut {
     /// Per op, in batch order: the co-members whose partitions receive it.
@@ -669,8 +754,11 @@ async fn authorize(
     let mut members_cache: HashMap<Uuid, ProjectMembers> = HashMap::new();
 
     let revoked = still_revoked(tx, &mut members_cache, caller, ops).await?;
+    let mut contributions = Contributions::load(tx, caller, ops).await?;
     let mut revocations: Vec<Revocation> = Vec::new();
     let mut moved: Vec<Uuid> = Vec::new();
+    // (entity, old scope, new scope) of each move, for the contribution records to follow.
+    let mut moves: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = Vec::new();
     let mut fan_targets: Vec<Vec<Uuid>> = Vec::with_capacity(ops.len());
     // Per op, for a sealed entity: the scopes it was authorized against (see `bind_to_recipients`).
     let mut authorized: Vec<Vec<Uuid>> = Vec::with_capacity(ops.len());
@@ -699,19 +787,23 @@ async fn authorize(
                 targets = members.active_ids();
                 allowed.push(pid);
             }
+            contributions.check(op, caller, pid, members)?;
+        } else {
+            contributions.check_personal(op, caller);
         }
 
         // An entity moving out of a shared project: the old project's members get the move too,
-        // and those who cannot see the new scope lose the entity, which takes an editor.
+        // and those who cannot see the new scope lose the entity, which takes an editor. Every op
+        // of the moving entity carries the old shared scope in `allowed` so co-members of both
+        // projects receive every re-encrypted field, not only the winning op.
         if op.entity == WireKind::TodoSealed {
             if let Some((winner, move_op, old)) = scopes.move_of(ops, op.entity_id)? {
-                if winner == i {
-                    moved.push(op.entity_id);
-                    if let Some(old) = old {
-                        let old_members = project_members(tx, &mut members_cache, old).await?;
-                        if old_members.is_shared() {
-                            old_members.require_role(caller, Role::Editor)?;
-                            allowed.push(old);
+                if let Some(old_pid) = old {
+                    let old_members = project_members(tx, &mut members_cache, old_pid).await?;
+                    if old_members.is_shared() {
+                        old_members.require_role(caller, Role::Editor)?;
+                        allowed.push(old_pid);
+                        if winner == i {
                             let left_behind: Vec<Uuid> = old_members
                                 .active_ids()
                                 .into_iter()
@@ -728,6 +820,10 @@ async fn authorize(
                         }
                     }
                 }
+                if winner == i {
+                    moved.push(op.entity_id);
+                    moves.push((op.entity_id, old, move_op.scope));
+                }
             }
         }
         targets.retain(|member| *member != caller);
@@ -735,6 +831,10 @@ async fn authorize(
         authorized.push(allowed);
     }
     bind_to_recipients(tx, ops, &authorized, &mut fan_targets, &mut revocations).await?;
+    for (entity_id, old, new) in moves {
+        crate::sync::access::follow_move(tx, caller, entity_id, old, new).await?;
+    }
+    crate::sync::access::pin(tx, caller, &contributions.to_pin).await?;
     Ok(FanOut {
         targets: fan_targets,
         revocations,

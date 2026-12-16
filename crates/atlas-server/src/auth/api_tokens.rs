@@ -537,10 +537,13 @@ pub async fn open_session(
         expired: bool,
         can_write: bool,
     }
-    // An expired token is not "used": its last use stays the last session it opened.
+    // A refused exchange (expired token, disabled or deletion-scheduled account) is not "used":
+    // its last use stays the last session it opened.
     let row: Row = sqlx::query_as(
         "UPDATE api_tokens t
-            SET last_used_at = CASE WHEN t.expires_at IS NULL OR t.expires_at > now()
+            SET last_used_at = CASE WHEN (t.expires_at IS NULL OR t.expires_at > now())
+                                     AND u.disabled_at IS NULL
+                                     AND u.deletion_scheduled_at IS NULL
                                     THEN now() ELSE t.last_used_at END
            FROM users u
           WHERE t.id = $1 AND t.auth_hash = $2 AND t.revoked_at IS NULL AND u.id = t.user_id

@@ -1,5 +1,5 @@
 {
-  "_doc": "App definitions and the scope engine (docs/architecture.md, App definitions), asserted by packages/client-core (scopeRules.test.ts) and crates/atlas-client (registry.rs) alike. `definition` is a test app shaped like todo, with kinds core has no code for (`vector_note`, two hops; `vector_tag`, no rule); core's own tests register it. A case's `expected` is `personal`, `unknown` or `project:<id>`. `invalid` lists definitions both sides must refuse. A `null` scope or actor_field is the same as none.",
+  "_doc": "App definitions and the scope engine (docs/architecture.md, App definitions), asserted by packages/client-core (scopeRules.test.ts) and crates/atlas-client (registry.rs) alike. `definition` is a test app shaped like todo, with kinds core has no code for (`vector_note`, two hops; `vector_tag`, no rule); core's own tests register it. A case's `expected` is `personal`, `unknown` or `project:<id>`. `invalid` lists definitions both sides must refuse. A `null` scope or actor_field is the same as none. `access` gives each kind's access class (docs/decisions/0008-access-classes.md); `served` says whether a client keeps an op the server served with that `access` (null: left out) once opened as that kind.",
   "definition": {
     "app": "todo",
     "kinds": {
@@ -23,7 +23,8 @@
             "field": "task_id",
             "kind": "task"
           }
-        ]
+        ],
+        "access": "contribute"
       },
       "activity": {
         "scope": [
@@ -55,7 +56,8 @@
             "field": "section_id",
             "kind": "section"
           }
-        ]
+        ],
+        "access": "contribute"
       },
       "vector_tag": {}
     }
@@ -505,6 +507,88 @@
           "journal.draft": {}
         }
       }
+    },
+    {
+      "why": "an unknown access class",
+      "definition": {
+        "app": "todo",
+        "kinds": {
+          "vector_tag": {
+            "access": "comment"
+          }
+        }
+      }
+    },
+    {
+      "why": "a share container as a contribution",
+      "definition": {
+        "app": "todo",
+        "kinds": {
+          "project": {
+            "access": "contribute"
+          }
+        }
+      }
+    },
+    {
+      "why": "a contribution in an app without share containers",
+      "definition": {
+        "app": "journal",
+        "kinds": {
+          "journal.entry": {
+            "access": "contribute"
+          }
+        }
+      }
+    }
+  ],
+  "access": [
+    {
+      "kind": "vector_note",
+      "access": "contribute"
+    },
+    {
+      "kind": "comment",
+      "access": "contribute"
+    },
+    {
+      "kind": "task",
+      "access": "edit"
+    },
+    {
+      "kind": "vector_tag",
+      "access": "edit"
+    },
+    {
+      "kind": "unregistered_kind",
+      "access": "edit"
+    }
+  ],
+  "served": [
+    {
+      "kind": "vector_note",
+      "access": "contribute",
+      "kept": true
+    },
+    {
+      "kind": "vector_note",
+      "access": null,
+      "kept": true
+    },
+    {
+      "kind": "comment",
+      "access": "contribute",
+      "kept": true
+    },
+    {
+      "kind": "task",
+      "access": "contribute",
+      "kept": false
+    },
+    {
+      "kind": "task",
+      "access": null,
+      "kept": true
     }
   ]
 }

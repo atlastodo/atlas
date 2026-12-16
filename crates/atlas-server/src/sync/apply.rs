@@ -412,7 +412,10 @@ pub(super) async fn partition_heads(
     users: &[Uuid],
 ) -> AppResult<HashMap<Uuid, i64>> {
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT u.id, COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = u.id), 0)
+        "SELECT u.id, GREATEST(
+             COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = u.id), 0),
+             COALESCE((SELECT purged_seq FROM sync_purge_watermarks WHERE user_id = u.id), 0)
+         )
            FROM UNNEST($1::uuid[]) AS u(id)",
     )
     .bind(users)
@@ -442,6 +445,9 @@ pub(super) async fn apply_live(
         });
         batch.ops.push((*op).clone());
         batch.cursor = batch.cursor.max(*seq);
+    }
+    for (user, batch) in batches.iter_mut() {
+        super::access::stamp(tx, *user, &mut batch.ops).await?;
     }
     Ok((seqs, batches))
 }

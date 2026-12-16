@@ -13,13 +13,13 @@
 # an upcoming version.
 #
 # Usage:
-#   scripts/release-notes.sh <x.y.z[-rc.N]|vX.Y.Z>   # default: the root package.json version
+#   scripts/release-notes.sh <x.y.z[-rc.N]|vX.Y.Z>   # default: Cargo.toml's version
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(node -p 'require("./package.json").version')"
+VERSION="$(sed -nE 's/^version = "(.*)"$/\1/p' Cargo.toml | head -1)"
 if [[ $# -gt 0 ]]; then
   VERSION="${1#v}"
 fi

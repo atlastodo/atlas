@@ -33,6 +33,7 @@ package(atlas-server) & (
         | test(=malformed_links_do_not_break_downloads_or_gc)
         | test(=attachment_ops_purge_ordinarily_with_retention)
         | test(=an_account_purge_deletes_the_accounts_blob_files)
+        | test(=account_purge_preserves_blobs_bound_to_active_shared_project)
         | test(=the_object_store_backend_keeps_the_blob_store_guarantees)
         | test(=deleting_a_task_revokes_and_frees_its_attachments)
         | test(=a_forged_reference_grants_neither_access_nor_gc_protection)

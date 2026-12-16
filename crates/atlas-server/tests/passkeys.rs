@@ -957,3 +957,49 @@ async fn a_password_change_keeps_the_passkeys() {
     let (status, _) = passkey_login(&router, &mut auth).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn passkey_assertion_rejects_leaked_prf_results() {
+    let router = setup().await;
+    let (acct, mut auth, _) = passkey_signup(&router, 81).await;
+
+    // Login assertion carrying `clientExtensionResults.prf.results` is rejected with 400.
+    let options = login_options(&router, None).await;
+    let mut credential = auth.assert(&options, RP_ID, ORIGIN, true);
+    credential["clientExtensionResults"] = json!({
+        "prf": { "results": { "first": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" } }
+    });
+    let (status, resp) = send(
+        &router,
+        "POST",
+        "/auth/passkeys/login",
+        None,
+        json!({ "credential": credential, "device_name": "Phone" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp:?}");
+
+    // Re-auth assertion carrying `prf.results` is rejected too.
+    let (status, opts) = send(
+        &router,
+        "POST",
+        "/auth/passkeys/reauth/options",
+        Some(&acct.access),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut credential = auth.assert(&opts["options"], RP_ID, ORIGIN, true);
+    credential["clientExtensionResults"] = json!({
+        "prf": { "results": { "first": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" } }
+    });
+    let (status, resp) = send(
+        &router,
+        "POST",
+        "/auth/passkeys/reauth",
+        Some(&acct.access),
+        json!({ "credential": credential }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp:?}");
+}

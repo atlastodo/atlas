@@ -1,4 +1,4 @@
-//! A signed-in account held in memory (`TokenSession.connect` in `packages/sdk`): an API-token
+//! A signed-in account held in memory (as `TokenSession.connect` in `dart/atlas_sdk`): an API-token
 //! session, the keys the token carries, the store and its sync.
 
 use std::path::PathBuf;
@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::api::{ApiClient, Transport, UreqTransport};
+#[cfg(feature = "http")]
+use crate::api::UreqTransport;
+use crate::api::{ApiClient, Transport};
 use crate::crypto::{
     derive_api_token_keys, parse_api_token, unwrap_api_token_app_keys, unwrap_api_token_keys,
     unwrap_signing_key, x25519_public_key, ApiTokenParts, Keyring, TODO_APP,
@@ -14,7 +16,7 @@ use crate::crypto::{
 use crate::discovery::{describe_incompatibility, server_incompatibility, ServerRequirements};
 use crate::error::{Error, Result};
 use crate::project_keys::{hydrate_project_keys, HydrateOptions};
-use crate::scope::{is_project_creator, revive_locked_values};
+use crate::scope::{is_project_creator, revive_locked_values_with};
 use crate::state;
 use crate::store::Store;
 use crate::sync::{SyncClient, SyncContext, SyncResult};
@@ -95,9 +97,17 @@ impl Session {
         }
         let todo = app == TODO_APP;
         let auth = derive_api_token_keys(&parts).auth;
+        #[cfg(feature = "http")]
         let transport = opts
             .transport
             .unwrap_or_else(|| Box::new(UreqTransport::default()));
+        #[cfg(not(feature = "http"))]
+        let transport = opts.transport.ok_or_else(|| {
+            Error::atlas(
+                "no_transport",
+                "built without the \"http\" feature: pass a transport",
+            )
+        })?;
         let mut api = ApiClient::new(&opts.server_url, transport);
         if opts.check_discovery {
             let discovery = api.get_discovery()?;
@@ -131,6 +141,7 @@ impl Session {
         let session = api.open_api_token_session(&parts.id, &auth)?;
         api.set_token(Some(session.access_token.clone()));
         api.set_sync_apps(Some(app.clone()));
+        api.set_can_write(session.write);
 
         if !session.apps.contains(&app) {
             let carried: Vec<String> = session.apps.iter().map(|a| app_name(a)).collect();
@@ -194,6 +205,9 @@ impl Session {
                     for pending in cached.sealed {
                         store.add_sealed(pending);
                     }
+                    for tombstone in cached.pending_tombstones {
+                        store.add_pending_tombstone(tombstone);
+                    }
                     cursor = cached.cursor;
                 }
             }
@@ -215,12 +229,26 @@ impl Session {
         Ok(s)
     }
 
-    /// Pull everything, then load the shared projects' keys under the synced trust state.
+    /// Pull everything, then load the shared projects' keys under the synced trust state,
+    /// before running the protocol 6 migration pass.
     fn initial_sync(&mut self) -> Result<()> {
-        self.sync_now()?;
         if self.app != TODO_APP {
             // Shared projects and their keys are todo's.
+            self.sync_now()?;
             return Ok(());
+        }
+        // Pull synced state first without running legacy migration (project keys are not loaded yet).
+        {
+            if !self.store.unsynced_ops().is_empty() {
+                crate::apps::assert_apps_defined([self.app.as_str()]).map_err(Error::Protocol)?;
+            }
+            let mut cx = SyncContext {
+                api: &self.api,
+                store: &mut self.store,
+                keyring: &self.keyring,
+                user_id: Some(&self.user_id),
+            };
+            self.sync.sync_without_legacy(&mut cx)?;
         }
         let user_id = self.user_id.clone();
         let trust = read_key_trust(&self.store);
@@ -248,12 +276,25 @@ impl Session {
                 is_creator: &is_creator,
                 trust,
                 user_id: Some(&user_id),
-                record: true,
+                record: self.can_write,
             },
         )?;
         if result.changed {
             let legacy = !self.api.is_legacy_migrated(&self.store);
-            revive_locked_values(&mut self.store, &self.keyring, Some(&user_id), legacy);
+            revive_locked_values_with(
+                &mut self.store,
+                &self.keyring,
+                Some(&user_id),
+                legacy,
+                self.can_write,
+            );
+        }
+        // Flush any trust writes/repairs and run the protocol 6 migration now that project keys
+        // are loaded.
+        if result.changed
+            || !self.store.unsynced_ops().is_empty()
+            || (self.can_write && !self.sync.legacy_done())
+        {
             self.sync_now()?;
         }
         Ok(())
@@ -288,6 +329,7 @@ impl Session {
             cursor: self.sync.cursor(),
             ops: self.store.winning_ops(),
             sealed: self.store.sealed().to_vec(),
+            pending_tombstones: self.store.pending_tombstones(),
         };
         state::save(dir, &self.token, &self.server_url, &self.app, &cached)?;
         Ok(true)

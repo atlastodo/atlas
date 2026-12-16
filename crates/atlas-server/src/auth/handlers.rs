@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::account_purge;
 use super::api_tokens;
 use super::kdf::Kdf;
-use super::password::{hash_password, verify_password};
+use super::password::{hash_password_async, verify_password_async};
 use super::recovery::{self, Challenge};
 use super::root_key::{self, AppKeyInput, AppKeyView};
 use super::token::{generate_refresh_token, hash_refresh_token, issue_access_token};
@@ -387,7 +387,9 @@ const MAX_DISPLAY_NAME_LEN: usize = 200;
 /// A recovery public key must be a 32-byte X25519 key in hex, and not the device key (which
 /// every signed-in device holds, exactly what recovery must not depend on).
 fn validate_recovery_public_key(key: Option<&str>, device_key: Option<&str>) -> AppResult<()> {
-    let key = key.ok_or_else(|| AppError::BadRequest("recovery_public_key is required".into()))?;
+    let key = key
+        .map(str::trim)
+        .ok_or_else(|| AppError::BadRequest("recovery_public_key is required".into()))?;
     if recovery::parse_public_key(key).is_none() {
         return Err(AppError::BadRequest(
             "recovery_public_key must be 32 bytes of hex".into(),
@@ -450,8 +452,8 @@ async fn authenticate(
         return Err(AppError::Unauthorized);
     }
     let failures = ratelimit::account_failures();
-    if failures.is_blocked(email, ip, Instant::now()) {
-        return Err(AppError::TooManyRequests);
+    if let Some(wait) = failures.retry_after(email, ip, Instant::now()) {
+        return Err(AppError::RateLimited(ratelimit::retry_after_secs(wait)));
     }
     let verified = verify_login(state, email, password).await;
     match &verified {
@@ -493,16 +495,16 @@ async fn verify_login(state: &AppState, email: &str, password: &str) -> AppResul
         Some(u) => match u.password_hash.clone() {
             Some(hash) => (u, hash),
             None => {
-                let _ = verify_password(password, DUMMY_HASH);
+                let _ = verify_password_async(password.to_owned(), DUMMY_HASH.to_owned()).await;
                 return Err(AppError::Unauthorized);
             }
         },
         None => {
-            let _ = verify_password(password, DUMMY_HASH);
+            let _ = verify_password_async(password.to_owned(), DUMMY_HASH.to_owned()).await;
             return Err(AppError::Unauthorized);
         }
     };
-    if !verify_password(password, &hash).map_err(|_| AppError::Internal)? {
+    if !verify_password_async(password.to_owned(), hash).await? {
         return Err(AppError::Unauthorized);
     }
     // Only after the password verifies: a disabled or legacy account answers like a wrong
@@ -534,10 +536,10 @@ async fn verify_current_password(
     .fetch_optional(&state.pool)
     .await?;
     let user = user.ok_or(AppError::Unauthorized)?;
-    let Some(hash) = user.password_hash.as_deref() else {
+    let Some(hash) = user.password_hash.clone() else {
         return Err(AppError::InvalidCredentials);
     };
-    if !verify_password(password, hash).map_err(|_| AppError::Internal)? {
+    if !verify_password_async(password.to_owned(), hash).await? {
         return Err(AppError::InvalidCredentials);
     }
     Ok(user)
@@ -622,7 +624,7 @@ pub(super) async fn passkey_sign_in(
 
 /// Drop every passkey of `user_id` and its outstanding re-auth proofs: a recovery, a scheduled
 /// deletion and a dropped root key all end what the passkeys unlock.
-pub(super) async fn drop_passkeys(
+pub(crate) async fn drop_passkeys(
     executor: &mut sqlx::PgConnection,
     user_id: Uuid,
 ) -> AppResult<()> {
@@ -741,6 +743,22 @@ async fn start_new_session(
     Ok(session)
 }
 
+/// Trim a device name and truncate to at most 100 bytes on a UTF-8 character boundary.
+fn clean_device_name(device_name: Option<String>) -> Option<String> {
+    let trimmed = device_name?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 100 {
+        return Some(trimmed);
+    }
+    let mut end = 100;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
+}
+
 /// Create a session (access token + refresh token row) on `conn`, so a rotation can insert it in
 /// the transaction that consumed its predecessor. The response carries the account's key
 /// material, the root key slot and app keys included.
@@ -762,16 +780,7 @@ async fn start_session(
     )
     .map_err(|_| AppError::Internal)?;
 
-    let clean_device_name = device_name
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .map(|n| {
-            if n.len() > 100 {
-                n[..100].to_string()
-            } else {
-                n
-            }
-        });
+    let clean_device_name = clean_device_name(device_name);
 
     let refresh = generate_refresh_token();
     let expires_at =
@@ -889,7 +898,11 @@ async fn insert_user(
     .bind(&req.encrypted_private_key)
     .bind(&req.recovery_encrypted_dek)
     .bind(&req.recovery_encrypted_private_key)
-    .bind(&req.recovery_public_key)
+    .bind(
+        req.recovery_public_key
+            .as_deref()
+            .map(|k| k.trim().to_ascii_lowercase()),
+    )
     .bind(kdf.version())
     .bind(kdf.params())
     .bind(
@@ -1077,28 +1090,35 @@ pub async fn signup(
     if display_name.len() > MAX_DISPLAY_NAME_LEN {
         return Err(AppError::BadRequest("display name is too long".into()));
     }
+    // Pre-check the invite before any Argon2 or passkey challenge work so a bogus code reveals
+    // nothing and burns no CPU; `tx` re-locks it below so concurrent signups serialize cleanly.
+    if let Some(ref code) = invite_code {
+        crate::invites::lock_valid(&state.pool, code)
+            .await?
+            .ok_or(AppError::InviteInvalid)?;
+    }
+    // Spend and verify the passkey ceremony outside the write transaction so a failed verification
+    // cannot roll back the challenge consumption and replay it.
+    let passkey = match (&req.passkey, req.user_id) {
+        (Some(passkey), Some(user_id)) => {
+            Some(super::passkeys::verify_signup_passkey(&state, user_id, passkey).await?)
+        }
+        _ => None,
+    };
+    // Run Argon2id off Tokio's worker threads and outside the DB transaction so no pooled
+    // connection or invite row lock is held while hashing.
+    let password_hash = match &req.password {
+        Some(password) => Some(hash_password_async(password.clone()).await?),
+        None => None,
+    };
     // User creation, its app keys and (on the invite path) the invite's consumption commit together.
     let mut tx = state.pool.begin().await?;
-    // The invite is validated and locked first, before the duplicate-email check and any Argon2
-    // work (`invites::lock_valid`).
     let invite_id = match invite_code {
         Some(code) => Some(
             crate::invites::lock_valid(&mut *tx, &code)
                 .await?
                 .ok_or(AppError::InviteInvalid)?,
         ),
-        None => None,
-    };
-    // A passkey signup answers the ceremony `POST /auth/passkeys/signup/options` began for this
-    // account id; it is verified (and spent) before the account exists.
-    let passkey = match (&req.passkey, req.user_id) {
-        (Some(passkey), Some(user_id)) => {
-            Some(super::passkeys::verify_signup_passkey(&state, &mut tx, user_id, passkey).await?)
-        }
-        _ => None,
-    };
-    let password_hash = match &req.password {
-        Some(password) => Some(hash_password(password).map_err(|_| AppError::Internal)?),
         None => None,
     };
     let Some(user) = insert_user(
@@ -1356,7 +1376,7 @@ pub async fn change_password(
         root_key::validate_wrap("encrypted_root_key", root)?;
     }
 
-    let new_hash = hash_password(&req.new_password).map_err(|_| AppError::Internal)?;
+    let new_hash = hash_password_async(req.new_password.clone()).await?;
     let mut tx = state.pool.begin().await?;
     // The root slot moves with the legacy wraps, and only for an account that has a root: a
     // request cannot install one here (that is `POST /auth/root-key`, set once).
@@ -1542,8 +1562,8 @@ pub async fn recover_account(
     }
     // Failures count per email and address, as for login.
     let failures = ratelimit::account_failures();
-    if failures.is_blocked(&email, ip, Instant::now()) {
-        return Err(AppError::TooManyRequests);
+    if let Some(wait) = failures.retry_after(&email, ip, Instant::now()) {
+        return Err(AppError::RateLimited(ratelimit::retry_after_secs(wait)));
     }
     let recovered = recover(&state, &email, &req, kdf).await;
     match &recovered {
@@ -1551,7 +1571,9 @@ pub async fn recover_account(
             let known = email_has_account(&state, &email).await;
             failures.record_failure(&email, ip, Instant::now(), known)
         }
-        Ok(_) => failures.reset(&email, ip),
+        Ok(_) | Err(AppError::AccountDisabled | AppError::AccountDeleted) => {
+            failures.reset(&email, ip)
+        }
         Err(_) => {}
     }
     recovered
@@ -1570,23 +1592,21 @@ async fn recover(
     if claims.email != email {
         return Err(AppError::Unauthorized);
     }
-    let (
-        user_id,
-        old_hash,
-        public_key,
-        recovery_public_key,
-        recovery_kem_public_key,
-        todo_token_issued,
-    ): (
-        Uuid,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        bool,
-    ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        password_hash: Option<String>,
+        public_key: Option<String>,
+        recovery_public_key: Option<String>,
+        recovery_kem_public_key: Option<String>,
+        disabled_at: Option<OffsetDateTime>,
+        deletion_scheduled_at: Option<OffsetDateTime>,
+        todo_token_issued: bool,
+    }
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT u.id, u.password_hash, u.public_key, u.recovery_public_key,
-                u.recovery_kem_public_key, {TODO_TOKEN_ISSUED}
+                u.recovery_kem_public_key, u.disabled_at, u.deletion_scheduled_at,
+                {TODO_TOKEN_ISSUED} AS todo_token_issued
            FROM users u
           WHERE u.email = $1 AND u.is_e2ee = TRUE"
     )))
@@ -1594,13 +1614,14 @@ async fn recover(
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::Unauthorized)?;
+    let (user_id, old_hash) = (row.id, row.password_hash);
     let (version, key) = recovery::recipient(
-        recovery_kem_public_key.as_deref(),
-        recovery_public_key.as_deref(),
-        public_key.as_deref(),
+        row.recovery_kem_public_key.as_deref(),
+        row.recovery_public_key.as_deref(),
+        row.public_key.as_deref(),
     )
     .ok_or(AppError::Unauthorized)?;
-    if version == recovery::RECOVERY_KEY_V1 && todo_token_issued {
+    if version == recovery::RECOVERY_KEY_V1 && row.todo_token_issued {
         return Err(AppError::Unauthorized);
     }
     if claims.ver != version
@@ -1610,6 +1631,18 @@ async fn recover(
         || !recovery::response_matches(secret, &req.challenge_token, &req.challenge_response)
     {
         return Err(AppError::Unauthorized);
+    }
+    // Only after the challenge verifies: disabled and past-grace accounts answer like a wrong
+    // response to anyone who cannot prove the phrase. Within the 30-day deletion grace window
+    // recovery stays allowed so a passkey-only account can set a password before cancelling.
+    if row.disabled_at.is_some() {
+        return Err(AppError::AccountDisabled);
+    }
+    if row
+        .deletion_scheduled_at
+        .is_some_and(account_purge::is_past_grace)
+    {
+        return Err(AppError::AccountDeleted);
     }
 
     if let Some(root) = &req.encrypted_root_key {
@@ -1627,15 +1660,28 @@ async fn recover(
         }
     }
 
-    let new_hash = hash_password(&req.new_auth_hash).map_err(|_| AppError::Internal)?;
+    let new_hash = hash_password_async(req.new_auth_hash.clone()).await?;
     let mut tx = state.pool.begin().await?;
-    let (has_root, has_recovery_slot): (bool, bool) = sqlx::query_as(
-        "SELECT root_key_created_at IS NOT NULL, recovery_encrypted_root_key IS NOT NULL
+    let (has_root, has_recovery_slot, disabled, deletion_scheduled_at): (
+        bool,
+        bool,
+        bool,
+        Option<OffsetDateTime>,
+    ) = sqlx::query_as(
+        "SELECT root_key_created_at IS NOT NULL, recovery_encrypted_root_key IS NOT NULL,
+                disabled_at IS NOT NULL, deletion_scheduled_at
            FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
+    if disabled {
+        return Err(AppError::AccountDisabled);
+    }
+    if deletion_scheduled_at.is_some_and(account_purge::is_past_grace) {
+        return Err(AppError::AccountDeleted);
+    }
     let updated = sqlx::query(
         "UPDATE users
             SET password_hash = $1,
@@ -1955,7 +2001,7 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
 
 /// One live refresh-token family, i.e. a signed-in device: every `refresh_tokens` row issued to
 /// one `(user_id, device_id)`. The live row's `created_at` is the family's last use, and the
-/// family's `MIN(created_at)` is when the device first signed in.
+/// family's `COALESCE(MIN(signed_in_at), MIN(created_at))` is when the device first signed in.
 #[derive(Debug, Serialize)]
 pub struct SessionView {
     pub device_id: Uuid,
@@ -1984,7 +2030,7 @@ pub async fn list_sessions(
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT device_id,
                 MAX(device_name) AS device_name,
-                MIN(created_at) AS created_at,
+                COALESCE(MIN(signed_in_at), MIN(created_at)) AS created_at,
                 MAX(created_at) FILTER (WHERE revoked_at IS NULL AND expires_at > now()) AS last_used_at,
                 MAX(expires_at) FILTER (WHERE revoked_at IS NULL AND expires_at > now()) AS expires_at
            FROM refresh_tokens
@@ -2179,17 +2225,16 @@ pub async fn delete_account(
         .bind(row.id)
         .execute(&mut *tx)
         .await?;
-    drop_passkeys(&mut tx, row.id).await?;
-    tx.commit().await?;
-
     sqlx::query(
         "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
     )
-    .bind(user.user_id)
-    .execute(&state.pool)
+    .bind(row.id)
+    .execute(&mut *tx)
     .await?;
     // Cancelling the deletion signs in again; it must not bring integrations back with it.
-    api_tokens::revoke_all(&state.pool, user.user_id).await?;
+    api_tokens::revoke_all(&mut *tx, row.id).await?;
+    drop_passkeys(&mut tx, row.id).await?;
+    tx.commit().await?;
 
     state.hub.close_user_sockets(user.user_id);
     broadcast_membership_change(&state, user.user_id).await;
@@ -2285,18 +2330,39 @@ pub async fn cancel_account_deletion(
     let user = authenticate(&state, &email, &req.password, ClientIp::of(client)).await?;
 
     match user.deletion_scheduled_at {
-        None => Ok(Json(
-            start_new_session(&state, &user, req.device_name, req.install_key.as_deref()).await?,
-        )),
+        None => {
+            sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
+                .bind(user.id)
+                .execute(&state.pool)
+                .await?;
+            Ok(Json(
+                start_new_session(&state, &user, req.device_name, req.install_key.as_deref())
+                    .await?,
+            ))
+        }
         Some(scheduled_at) => {
             if account_purge::is_past_grace(scheduled_at) {
                 return Err(AppError::AccountDeleted);
             }
 
-            sqlx::query("UPDATE users SET deletion_scheduled_at = NULL WHERE id = $1")
-                .bind(user.id)
-                .execute(&state.pool)
-                .await?;
+            // The account, then its memberships: the lock order a claim of ownership takes too.
+            let mut tx = state.pool.begin().await?;
+            sqlx::query(
+                "UPDATE users SET deletion_scheduled_at = NULL, last_login_at = now() WHERE id = $1",
+            )
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+            // An owner whose projects were claimed while the deletion was pending owns them again.
+            sqlx::query(
+                "UPDATE project_members SET role = 'owner', demoted_by_claim = FALSE,
+                        updated_at = now()
+                  WHERE user_id = $1 AND demoted_by_claim AND state = 'active'",
+            )
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
 
             broadcast_membership_change(&state, user.id).await;
 
@@ -2353,5 +2419,23 @@ mod tests {
         );
         assert!(validate_auth_hash(&format!("{}g", &hash[1..])).is_err());
         assert!(validate_auth_hash(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn device_name_truncation_respects_utf8_boundaries() {
+        assert_eq!(clean_device_name(None), None);
+        assert_eq!(clean_device_name(Some("   ".into())), None);
+        assert_eq!(
+            clean_device_name(Some("  Pixel 9  ".into())).as_deref(),
+            Some("Pixel 9")
+        );
+        // 35 three-byte characters = 105 bytes; byte 100 lands inside a code point.
+        let wide = "日".repeat(35);
+        let cleaned = clean_device_name(Some(wide)).unwrap();
+        assert!(cleaned.len() <= 100);
+        assert_eq!(cleaned, "日".repeat(33));
+        // 4-byte emoji straddling byte 100.
+        let emoji = format!("{}🎉", "a".repeat(99));
+        assert_eq!(clean_device_name(Some(emoji)).unwrap(), "a".repeat(99));
     }
 }

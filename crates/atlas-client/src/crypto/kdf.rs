@@ -96,6 +96,40 @@ pub fn kdf_from_wire(version: &Value, params: &Value) -> CryptoResult<Option<Pas
     }
 }
 
+/// `(kdf_version, kdf_params)` as the server takes them.
+pub fn kdf_to_wire(kdf: PasswordKdf) -> (u8, Value) {
+    match kdf {
+        PasswordKdf::Pbkdf2 { iterations } => (1, serde_json::json!({ "iterations": iterations })),
+        PasswordKdf::Argon2id {
+            memory_kib,
+            iterations,
+            parallelism,
+        } => (
+            2,
+            serde_json::json!({
+                "iterations": iterations,
+                "memory_kib": memory_kib,
+                "parallelism": parallelism,
+            }),
+        ),
+    }
+}
+
+/// A server naming no KDF predates per-account KDFs: only a version 1 credential keeps the
+/// account usable there.
+pub fn kdf_for_new_credential(server_kdf_version: &Value) -> PasswordKdf {
+    if server_kdf_version.is_null() {
+        LEGACY_KDF
+    } else {
+        CURRENT_KDF
+    }
+}
+
+/// A fresh 16-byte salt (hex).
+pub fn generate_salt() -> String {
+    hex::encode(super::random_bytes::<16>())
+}
+
 /// Raw Argon2id (type 2, version 0x13, no secret or associated data).
 pub fn argon2id(
     password: &[u8],

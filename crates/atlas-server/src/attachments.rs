@@ -46,6 +46,9 @@ const MAX_GRACE_DAYS: i32 = 36_500;
 /// Class id of the per-uploader advisory lock serializing a quota check with the write it admits.
 const QUOTA_LOCK_CLASS: i32 = 0x6174_6271;
 
+/// Class id of the per-blob advisory lock serializing blob admission with GC/orphan file deletion.
+const BLOB_LOCK_CLASS: i32 = 0x6174_626c;
+
 /// Temp and registry-less blob files younger than this may belong to a PUT in flight.
 const ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
@@ -445,14 +448,19 @@ impl BlobStore {
             .bind(uploader)
             .execute(&mut *tx)
             .await?;
-        let existing_row: Option<Uuid> =
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(BLOB_LOCK_CLASS)
+            .bind(sha)
+            .execute(&mut *tx)
+            .await?;
+        let existing_row: Option<Option<Uuid>> =
             sqlx::query_scalar("SELECT uploader_id FROM blobs WHERE sha256 = $1")
                 .bind(sha)
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some(owner) = existing_row {
             if self.exists(sha).await? {
-                if owner == uploader {
+                if owner == Some(uploader) {
                     // Restart the grace clock so the GC cannot free the blob before an offline
                     // device publishes its metadata.
                     sqlx::query(
@@ -483,7 +491,8 @@ impl BlobStore {
         self.commit(staged, sha).await?;
         sqlx::query(
             "INSERT INTO blobs (sha256, size, uploader_id) VALUES ($1, $2, $3)
-             ON CONFLICT (sha256) DO NOTHING",
+             ON CONFLICT (sha256) DO UPDATE
+                SET created_at = now(), unreferenced_since = NULL",
         )
         .bind(sha)
         .bind(size)
@@ -849,9 +858,15 @@ pub(crate) async fn bind_blobs(
     const MAY_REBIND: &str = concat!(
         " WHERE b.sha256 = src.sha",
         "   AND b.project_id IS DISTINCT FROM src.project_id",
-        "   AND (src.project_id IS NULL OR EXISTS (",
-        "     SELECT 1 FROM project_members d",
-        "      WHERE d.project_id = src.project_id AND d.user_id = $1 AND d.state = 'active'))",
+        "   AND (src.project_id IS NULL",
+        "     OR EXISTS (",
+        "       SELECT 1 FROM project_members d",
+        "        WHERE d.project_id = src.project_id AND d.user_id = $1 AND d.state = 'active')",
+        "     OR (NOT EXISTS (",
+        "         SELECT 1 FROM project_members d WHERE d.project_id = src.project_id)",
+        "       AND EXISTS (",
+        "         SELECT 1 FROM project_creators pc",
+        "          WHERE pc.project_id = src.project_id AND pc.user_id = $1)))",
         "   AND ((b.uploader_id = $1 AND NOT EXISTS (",
         "         SELECT 1 FROM project_members s WHERE s.project_id = b.project_id))",
         "     OR (src.moved AND EXISTS (",
@@ -889,7 +904,10 @@ pub(crate) async fn bind_blobs(
             .await?;
     }
     let current = concat!(
-        "UPDATE blobs b SET project_id = src.project_id",
+        "UPDATE blobs b SET project_id = src.project_id,",
+        "       uploader_id = CASE WHEN src.project_id IS NULL",
+        "                          OR NOT EXISTS (SELECT 1 FROM project_members d WHERE d.project_id = src.project_id)",
+        "                     THEN $1 ELSE b.uploader_id END",
         "  FROM (",
         "    SELECT DISTINCT ON (r.value #>> '{}') r.value #>> '{}' AS sha, es.scope AS project_id,",
         "           r.entity_id = ANY($4) AS moved",
@@ -976,7 +994,7 @@ pub async fn gc_once(
     let mut freed_files = 0u64;
     let mut bytes = 0u64;
     for (sha, size) in &rows {
-        match store.remove(sha).await {
+        match remove_if_absent(pool, store, sha).await {
             Ok(true) => {
                 freed_files += 1;
                 bytes += *size as u64;
@@ -1013,7 +1031,7 @@ async fn sweep_fs_orphans(pool: &sqlx::PgPool, store: &FsBlobStore) -> AppResult
         if shard_name.len() != 2 || !shard.file_type().await?.is_dir() {
             continue;
         }
-        let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut candidates: Vec<String> = Vec::new();
         let mut files = tokio::fs::read_dir(shard.path()).await?;
         while let Some(file) = files.next_entry().await? {
             let meta = file.metadata().await?;
@@ -1025,17 +1043,20 @@ async fn sweep_fs_orphans(pool: &sqlx::PgPool, store: &FsBlobStore) -> AppResult
                 if tokio::fs::remove_file(file.path()).await.is_ok() {
                     removed += 1;
                 }
-            } else if validate_sha256(&name).is_ok_and(|sha| sha == name) {
-                candidates.push((name, file.path()));
+            } else if validate_sha256(&name).is_ok_and(|sha| sha == name && shard_name == sha[..2])
+            {
+                candidates.push(name);
             }
         }
         if candidates.is_empty() {
             continue;
         }
-        let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
-        let known = known_shas(pool, &names).await?;
-        for (name, path) in candidates {
-            if !known.contains(&name) && tokio::fs::remove_file(&path).await.is_ok() {
+        let known = known_shas(pool, &candidates).await?;
+        let blob_store = BlobStore::Fs(store.clone());
+        for name in candidates {
+            if !known.contains(&name)
+                && matches!(remove_if_absent(pool, &blob_store, &name).await, Ok(true))
+            {
                 removed += 1;
             }
         }
@@ -1089,8 +1110,9 @@ async fn sweep_object_orphans(pool: &sqlx::PgPool, store: &ObjectBlobStore) -> A
             continue;
         }
         let known = known_shas(pool, &candidates).await?;
+        let blob_store = BlobStore::Object(store.clone());
         for sha in candidates.iter().filter(|sha| !known.contains(sha)) {
-            if store.store.delete(&store.key(sha)).await.is_ok() {
+            if matches!(remove_if_absent(pool, &blob_store, sha).await, Ok(true)) {
                 removed += 1;
             }
         }
@@ -1115,10 +1137,31 @@ async fn known_shas(pool: &sqlx::PgPool, shas: &[String]) -> AppResult<Vec<Strin
     )
 }
 
+/// Remove `sha` from `store` only if it still has no `blobs` row once the per-blob advisory lock
+/// is held, so a concurrent `admit()` cannot have its freshly written bytes deleted out from
+/// under it.
+async fn remove_if_absent(pool: &sqlx::PgPool, store: &BlobStore, sha: &str) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(BLOB_LOCK_CLASS)
+        .bind(sha)
+        .execute(&mut *tx)
+        .await?;
+    let still_present: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE sha256 = $1)")
+            .bind(sha)
+            .fetch_one(&mut *tx)
+            .await?;
+    if still_present {
+        return Ok(false);
+    }
+    store.remove(sha).await
+}
+
 /// Remove the stored blobs whose rows an account purge just deleted.
-pub async fn remove_files(store: &BlobStore, shas: &[String]) {
+pub async fn remove_files(pool: &sqlx::PgPool, store: &BlobStore, shas: &[String]) {
     for sha in shas {
-        if let Err(e) = store.remove(sha).await {
+        if let Err(e) = remove_if_absent(pool, store, sha).await {
             tracing::warn!(sha = %sha, error = %e, "could not delete blob");
         }
     }

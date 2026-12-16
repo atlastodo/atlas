@@ -52,6 +52,7 @@ pub(super) async fn ws_ticket(
     let scope = TicketScope {
         requested: requested.0,
         token_apps: user.token_apps.clone(),
+        api_token: user.api_token,
     };
     let ticket = state
         .hub
@@ -82,26 +83,43 @@ pub mod close_code {
 }
 
 /// Refuse a socket for an account or session the HTTP API would refuse (missing, disabled,
-/// deletion-scheduled, or a revoked device), so a closed socket cannot reconnect on its
-/// still-unexpired access token.
-async fn check_ws_session(pool: &sqlx::PgPool, user: Uuid, device: Option<Uuid>) -> AppResult<()> {
-    let row: Option<(bool, bool, bool)> = sqlx::query_as(
-        "SELECT disabled_at IS NOT NULL, deletion_scheduled_at IS NOT NULL,
-                $2::uuid IS NULL OR EXISTS (
-                    SELECT 1 FROM refresh_tokens
-                     WHERE user_id = $1 AND device_id = $2
-                       AND revoked_at IS NULL AND expires_at > now())
-           FROM users WHERE id = $1",
+/// deletion-scheduled, or a revoked/expired device or API-token session), so a closed socket
+/// cannot reconnect on its still-unexpired access token.
+async fn check_ws_session(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    device: Option<Uuid>,
+    api_token: bool,
+) -> AppResult<()> {
+    let row: Option<(bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT u.disabled_at IS NOT NULL,
+                u.deletion_scheduled_at IS NOT NULL,
+                CASE WHEN $3 THEN
+                    t.id IS NOT NULL AND (t.expires_at IS NULL OR t.expires_at > now())
+                ELSE
+                    $2::uuid IS NULL OR EXISTS (
+                        SELECT 1 FROM refresh_tokens
+                         WHERE user_id = $1 AND device_id = $2
+                           AND revoked_at IS NULL AND expires_at > now())
+                END,
+                COALESCE(t.expires_at <= now(), false)
+           FROM users u
+           LEFT JOIN api_tokens t
+             ON $3 AND t.id = $2 AND t.user_id = u.id AND t.revoked_at IS NULL
+          WHERE u.id = $1",
     )
     .bind(user)
     .bind(device)
+    .bind(api_token)
     .fetch_optional(pool)
     .await?;
     match row {
-        None | Some((_, _, false)) => Err(AppError::Unauthorized),
-        Some((true, _, _)) => Err(AppError::AccountDisabled),
-        Some((_, true, _)) => Err(AppError::Forbidden("account scheduled for deletion".into())),
-        Some((false, false, true)) => Ok(()),
+        None => Err(AppError::Unauthorized),
+        Some((true, _, _, _)) => Err(AppError::AccountDisabled),
+        Some((_, true, _, _)) => Err(AppError::Forbidden("account scheduled for deletion".into())),
+        Some((_, _, _, true)) if api_token => Err(AppError::ApiTokenExpired),
+        Some((false, false, false, _)) => Err(AppError::Unauthorized),
+        Some((false, false, true, _)) => Ok(()),
     }
 }
 
@@ -127,10 +145,15 @@ pub(super) async fn ws_handler(
     let Some(ticket) = state.hub.redeem_ticket(&params.ticket, Instant::now()) else {
         return AppError::Unauthorized.into_response();
     };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    if ticket.token_expires_at <= now {
+        return AppError::Unauthorized.into_response();
+    }
     let user = ticket.user;
     // Registered before the session check, so a session ended in between still closes it.
     let handle = state.hub.register_socket(user, ticket.device);
-    if let Err(e) = check_ws_session(&state.pool, user, ticket.device).await {
+    if let Err(e) = check_ws_session(&state.pool, user, ticket.device, ticket.scope.api_token).await
+    {
         return e.into_response();
     }
     // Subscribe before the backfill read so nothing committed in between is missed.
@@ -152,7 +175,10 @@ pub(super) async fn ws_handler(
         Err(e) => return e.into_response(),
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let lifetime = Duration::from_secs(ticket.token_expires_at.saturating_sub(now).max(0) as u64);
+    if ticket.token_expires_at <= now {
+        return AppError::Unauthorized.into_response();
+    }
+    let lifetime = Duration::from_secs((ticket.token_expires_at - now) as u64);
     let session = WsSession {
         user,
         expires_at: tokio::time::Instant::now() + lifetime,
@@ -226,7 +252,7 @@ async fn handle_socket(
             break;
         }
         page = match ops_page(&state.pool, &apps, user, cursor, MAX_PULL_LIMIT).await {
-            Ok(next) if next.operations.is_empty() => break,
+            Ok(next) if next.operations.is_empty() && next.cursor <= cursor => break,
             Ok(next) => next,
             Err(e) => {
                 let close = match e {

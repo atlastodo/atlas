@@ -3,7 +3,7 @@
 pub mod account_purge;
 pub mod api_tokens;
 mod handlers;
-pub(crate) use handlers::get_public_key;
+pub(crate) use handlers::{drop_passkeys, get_public_key};
 pub(crate) mod identity;
 pub mod kdf;
 pub mod passkeys;

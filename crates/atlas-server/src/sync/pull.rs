@@ -57,6 +57,7 @@ impl OpRow {
             entity_id: self.entity_id,
             scope: self.scope,
             pushed_by: self.pushed_by,
+            access: atlas_core::Access::Edit,
             change,
             ts: Hlc {
                 wall_ms: self.hlc_wall_ms as u64,
@@ -68,14 +69,15 @@ impl OpRow {
 }
 
 pub(super) async fn partition_head(conn: &mut PgConnection, user: Uuid) -> AppResult<i64> {
-    Ok(
-        sqlx::query_scalar(
-            "SELECT COALESCE(MAX(server_seq), 0) FROM operations WHERE user_id = $1",
-        )
-        .bind(user)
-        .fetch_one(conn)
-        .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT GREATEST(
+             COALESCE((SELECT MAX(server_seq) FROM operations WHERE user_id = $1), 0),
+             COALESCE((SELECT purged_seq FROM sync_purge_watermarks WHERE user_id = $1), 0)
+         )",
     )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Fetch a user's ops after `since` (ordered, bounded), for `/sync/pull` and WS backfill.
@@ -128,10 +130,11 @@ pub(super) async fn ops_page(
         }
     }
 
-    let operations = rows
+    let mut operations = rows
         .into_iter()
         .map(OpRow::into_operation)
         .collect::<AppResult<Vec<_>>>()?;
+    super::access::stamp(&mut *pool.acquire().await?, user, &mut operations).await?;
     Ok(PullResponse {
         operations,
         cursor,

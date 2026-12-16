@@ -774,7 +774,8 @@ async fn legacy_keys_list_what_is_left_and_what_is_covered() {
 }
 
 /// A commenter's copy of a shared item, even one replaying the legacy rows' stamps, does not make
-/// another member's legacy key `covered`: that member's client would drop its own copy unread.
+/// another member's legacy key `covered`: that member's client would drop its own copy unread. A
+/// commenter cannot write a task at all (decision 0008), so the replay is refused outright.
 #[tokio::test]
 async fn a_commenters_rows_do_not_cover_another_members_legacy_key() {
     let (state, router) = suite().await;
@@ -839,7 +840,7 @@ async fn a_commenters_rows_do_not_cover_another_members_legacy_key() {
         })
         .collect();
     let (status, body) = push(&router, &bob.token, None, forged).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
 
     let keys = legacy_keys(&router, &alice, None, "").await;
     let key = keys["entities"]

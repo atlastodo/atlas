@@ -21,7 +21,7 @@ use crate::field_policy::{
     should_encrypt_field, wire_kind_of,
 };
 use crate::scope::ScopeKey;
-use crate::store::{op_entity_id, OpenedSealed, SealedPending, Store};
+use crate::store::{op_entity_id, OpenedSealed, PendingTombstone, SealedPending, Store};
 
 /// The wire name of `field` of `kind` entity `id` under `key`: its tag, or the field when public.
 pub fn wire_field_of(key: &[u8; 32], kind: &str, id: &str, field: &str) -> String {
@@ -44,7 +44,7 @@ pub fn encode_op(op: &Operation, k: &ScopeKey) -> Result<Value> {
         KeyScope::Project(p) => Value::from(p.as_str()),
     };
     let ts = json!({ "wall_ms": op.ts.wall_ms, "counter": op.ts.counter, "node": op.ts.node });
-    Ok(match &op.change {
+    let mut out = match &op.change {
         Change::Delete => json!({
             "id": op.id, "entity": wire, "entity_id": id, "scope": scope, "op": "delete", "ts": ts,
         }),
@@ -70,6 +70,73 @@ pub fn encode_op(op: &Operation, k: &ScopeKey) -> Result<Value> {
                 "field": wire_field, "value": value, "ts": ts,
             })
         }
+    };
+    if crate::apps::access_of(kind) == atlas_core::Access::Contribute {
+        out["access"] = json!("contribute");
+    }
+    Ok(out)
+}
+
+/// The access class the server served `w` with.
+fn served_access(w: &Value) -> atlas_core::Access {
+    match w.get("access").and_then(Value::as_str) {
+        Some("contribute") => atlas_core::Access::Contribute,
+        _ => atlas_core::Access::Edit,
+    }
+}
+
+/// Result of attempting to open a v3 sealed envelope.
+pub(crate) enum SealOpen {
+    Opened(OpenedSealed),
+    /// Key not held yet or decryption/binding failed (keep aside for later).
+    Locked,
+    /// Violates scope/trust invariants (drop permanently).
+    Dropped,
+}
+
+pub(crate) fn open_sealed_checked(
+    keyring: &Keyring,
+    wire: &str,
+    id: &str,
+    wire_field: &str,
+    scope: Option<&str>,
+    envelope: &FieldEnvelope,
+) -> SealOpen {
+    let is_trust = Uuid::parse_str(id).ok() == Some(crate::trust::KEY_TRUST_UUID);
+    if is_trust && (scope.is_some() || envelope.kid != DEK_KEY_ID) {
+        return SealOpen::Dropped;
+    }
+    let (key, key_scope) = match scope {
+        None if envelope.kid == DEK_KEY_ID => (*keyring.dek(), KeyScope::Personal),
+        None => return SealOpen::Locked,
+        Some(p) => match keyring.project_key(p, &envelope.kid) {
+            Some(k) => (*k, KeyScope::Project(p.to_owned())),
+            None => return SealOpen::Locked,
+        },
+    };
+    let at = FieldLocation {
+        entity: wire,
+        entity_id: id,
+        field: wire_field,
+    };
+    let Ok(sealed) = open_sealed_field(&key, &key_scope, at, envelope) else {
+        return SealOpen::Locked;
+    };
+    let kind = sealed.kind;
+    if wire_kind_of(&kind).as_deref() != Some(wire)
+        || wire_field_of(&key, &kind, id, &sealed.field) != wire_field
+    {
+        return SealOpen::Locked;
+    }
+    if scope.is_some() && crate::apps::is_personal_only(&kind) {
+        return SealOpen::Dropped;
+    }
+    SealOpen::Opened(OpenedSealed {
+        kind,
+        field: sealed.field,
+        value: sealed.value,
+        key_id: envelope.kid.clone(),
+        scope: key_scope,
     })
 }
 
@@ -84,33 +151,10 @@ pub fn open_sealed(
     scope: Option<&str>,
     envelope: &FieldEnvelope,
 ) -> Option<OpenedSealed> {
-    let (key, key_scope) = match scope {
-        None if envelope.kid == DEK_KEY_ID => (*keyring.dek(), KeyScope::Personal),
-        None => return None,
-        Some(p) => (
-            *keyring.project_key(p, &envelope.kid)?,
-            KeyScope::Project(p.to_owned()),
-        ),
-    };
-    let at = FieldLocation {
-        entity: wire,
-        entity_id: id,
-        field: wire_field,
-    };
-    let sealed = open_sealed_field(&key, &key_scope, at, envelope).ok()?;
-    let kind = sealed.kind;
-    if wire_kind_of(&kind).as_deref() != Some(wire)
-        || wire_field_of(&key, &kind, id, &sealed.field) != wire_field
-    {
-        return None;
+    match open_sealed_checked(keyring, wire, id, wire_field, scope, envelope) {
+        SealOpen::Opened(o) => Some(o),
+        SealOpen::Locked | SealOpen::Dropped => None,
     }
-    Some(OpenedSealed {
-        kind,
-        field: sealed.field,
-        value: sealed.value,
-        key_id: envelope.kid.clone(),
-        scope: key_scope,
-    })
 }
 
 /// One decoded wire op.
@@ -126,7 +170,7 @@ pub struct Decoded {
 #[derive(Debug, Clone, Default)]
 pub struct Aside {
     pub sealed: Vec<SealedPending>,
-    pub tombstones: Vec<(String, Hlc, Uuid)>,
+    pub tombstones: Vec<PendingTombstone>,
 }
 
 fn parse_ts(w: &Value) -> Option<Hlc> {
@@ -145,7 +189,7 @@ pub fn decode_ops(
     let mut out: Vec<Decoded> = Vec::new();
     let mut aside = Aside::default();
     let mut page_kinds: Vec<(String, String)> = Vec::new();
-    let mut kindless: Vec<(String, Hlc, Uuid)> = Vec::new();
+    let mut kindless: Vec<PendingTombstone> = Vec::new();
     for w in wire_ops {
         let entity = w.get("entity").and_then(Value::as_str).unwrap_or_default();
         let (Some(id), Some(op_id), Some(ts)) = (
@@ -160,10 +204,12 @@ pub fn decode_ops(
         let Ok(entity_uuid) = Uuid::parse_str(id) else {
             continue;
         };
+        let canonical_id = entity_uuid.to_string();
+        let is_trust = entity_uuid == crate::trust::KEY_TRUST_UUID;
         let is_delete = w.get("op").and_then(Value::as_str) == Some("delete");
         // No device deletes the key-trust state (its facts are cleared field by field), and a
         // delete carries no envelope the server could not forge: one would wipe every pin.
-        if is_delete && id == crate::trust::KEY_TRUST_ID {
+        if is_delete && is_trust {
             continue;
         }
         let make = |kind: String, change: Change| Operation {
@@ -178,7 +224,7 @@ pub fn decode_ops(
                 continue;
             };
             let kind = String::from(kind);
-            page_kinds.push((id.to_owned(), kind.clone()));
+            page_kinds.push((canonical_id, kind.clone()));
             let legacy = entity != "project_member";
             if is_delete {
                 out.push(Decoded {
@@ -218,14 +264,28 @@ pub fn decode_ops(
         if kinds_of_wire(entity).is_empty() {
             continue; // a kind this build does not know: nothing here could show it
         }
+        let scope = w.get("scope").and_then(Value::as_str);
+        if is_trust && scope.is_some() {
+            // The key-trust state is personal-only (DEK): refuse project-key writes.
+            continue;
+        }
         if is_delete {
-            match real_kind_of(entity, None).or_else(|| store.kind_of(id)) {
+            let access = served_access(w);
+            match real_kind_of(entity, None).or_else(|| store.kind_of(&canonical_id)) {
+                Some(kind)
+                    if crate::apps::forged_access(&kind, access)
+                        || (scope.is_some() && crate::apps::is_personal_only(&kind)) => {}
                 Some(kind) => out.push(Decoded {
                     op: make(kind, Change::Delete),
                     opened: None,
                     legacy: false,
                 }),
-                None => kindless.push((id.to_owned(), ts, op_id)),
+                None => kindless.push(PendingTombstone {
+                    entity_id: canonical_id,
+                    ts,
+                    op: op_id,
+                    access,
+                }),
             }
             continue;
         }
@@ -233,11 +293,16 @@ pub fn decode_ops(
         else {
             continue;
         };
-        let scope = w.get("scope").and_then(Value::as_str);
         if let Some(kind) = real_kind_of(entity, Some(field)).filter(|k| {
             is_public_field(k.as_str(), field) && !should_encrypt_field(k.as_str(), field)
         }) {
-            page_kinds.push((id.to_owned(), kind.clone()));
+            if is_trust
+                || crate::apps::forged_access(&kind, served_access(w))
+                || (scope.is_some() && crate::apps::is_personal_only(&kind))
+            {
+                continue;
+            }
+            page_kinds.push((canonical_id, kind.clone()));
             let change = Change::Set {
                 field: field.to_owned(),
                 value: value.clone(),
@@ -252,21 +317,30 @@ pub fn decode_ops(
         let Some(envelope) = FieldEnvelope::from_value_v3(value) else {
             continue; // no sealed envelope: dropped
         };
-        let Some(opened) = open_sealed(keyring, entity, id, field, scope, &envelope) else {
-            aside.sealed.push(SealedPending {
-                wire: entity.to_owned(),
-                entity_id: id.to_owned(),
-                field: field.to_owned(),
-                scope: scope.map(str::to_owned),
-                envelope,
-                ts,
-                pushed_by: w
-                    .get("pushed_by")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            });
-            continue;
+        let opened = match open_sealed_checked(keyring, entity, id, field, scope, &envelope) {
+            SealOpen::Opened(o) => o,
+            SealOpen::Dropped => continue,
+            SealOpen::Locked => {
+                aside.sealed.push(SealedPending {
+                    wire: entity.to_owned(),
+                    entity_id: id.to_owned(),
+                    field: field.to_owned(),
+                    scope: scope.map(str::to_owned),
+                    envelope,
+                    ts,
+                    pushed_by: w
+                        .get("pushed_by")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    access: served_access(w),
+                });
+                continue;
+            }
         };
+        if crate::apps::forged_access(&opened.kind, served_access(w)) {
+            // A member's contribution that only an editor may write (decision 0008).
+            continue;
+        }
         if crate::apps::actor_field_of(&opened.kind).as_deref() == Some(opened.field.as_str()) {
             // The server says who pushed an op; an entry naming someone else as its writer is forged.
             let pushed_by = w.get("pushed_by").and_then(Value::as_str);
@@ -274,7 +348,7 @@ pub fn decode_ops(
                 continue;
             }
         }
-        page_kinds.push((id.to_owned(), opened.kind.clone()));
+        page_kinds.push((canonical_id, opened.kind.clone()));
         let change = Change::Set {
             field: opened.field,
             value: opened.value,
@@ -286,20 +360,21 @@ pub fn decode_ops(
         });
     }
     // A delete whose entity only this page names.
-    for (id, ts, op_id) in kindless {
-        match page_kinds.iter().find(|(i, _)| *i == id) {
+    for tombstone in kindless {
+        match page_kinds.iter().find(|(i, _)| *i == tombstone.entity_id) {
+            Some((_, kind)) if crate::apps::forged_access(kind, tombstone.access) => {}
             Some((_, kind)) => out.push(Decoded {
                 op: Operation {
-                    id: op_id,
+                    id: tombstone.op,
                     entity: kind.clone(),
-                    entity_id: Uuid::parse_str(&id).expect("parsed above"),
+                    entity_id: Uuid::parse_str(&tombstone.entity_id).expect("parsed above"),
                     change: Change::Delete,
-                    ts,
+                    ts: tombstone.ts,
                 },
                 opened: None,
                 legacy: false,
             }),
-            None => aside.tombstones.push((id, ts, op_id)),
+            None => aside.tombstones.push(tombstone),
         }
     }
     (out, aside)
@@ -342,21 +417,70 @@ mod tests {
     #[test]
     fn a_served_delete_of_the_key_trust_state_is_dropped() {
         crate::testing::register_test_app();
-        let (keyring, _, _) = keys();
+        let (keyring, personal, project) = keys();
         let store = Store::new(Uuid::nil());
-        let delete = |entity: &str| {
+        assert_eq!(
+            crate::trust::KEY_TRUST_UUID.to_string(),
+            crate::trust::KEY_TRUST_ID
+        );
+        let delete = |entity: &str, entity_id: &str| {
             json!({
-                "id": Uuid::now_v7(), "entity": entity, "entity_id": crate::trust::KEY_TRUST_ID,
+                "id": Uuid::now_v7(), "entity": entity, "entity_id": entity_id,
                 "op": "delete", "ts": { "wall_ms": 9_999_999_999_999u64, "counter": 0, "node": Uuid::nil() },
             })
         };
-        let (decoded, _) = decode_ops(
-            &[delete("todo.sealed"), delete("preference")],
+        let upper = crate::trust::KEY_TRUST_ID.to_uppercase();
+        let compact = crate::trust::KEY_TRUST_ID.replace('-', "");
+        let (decoded, aside) = decode_ops(
+            &[
+                delete("todo.sealed", crate::trust::KEY_TRUST_ID),
+                delete("todo.sealed", &upper),
+                delete("todo.sealed", &compact),
+                delete("preference", crate::trust::KEY_TRUST_ID),
+                delete("preference", &upper),
+            ],
             &keyring,
             &store,
             Some,
         );
         assert_eq!(decoded.len(), 0);
+        assert!(aside.tombstones.is_empty());
+
+        // Key-trust state and personal-only kinds sealed under a project key are dropped (not kept).
+        let forged_trust = encode_op(
+            &set(
+                EntityKind::Preference,
+                crate::trust::KEY_TRUST_UUID,
+                "accepted:p1",
+                json!(true),
+            ),
+            &project,
+        )
+        .unwrap();
+        let forged_label = encode_op(
+            &set(EntityKind::Label, Uuid::new_v4(), "name", json!("forged")),
+            &project,
+        )
+        .unwrap();
+        let valid_trust = encode_op(
+            &set(
+                EntityKind::Preference,
+                crate::trust::KEY_TRUST_UUID,
+                "keys_initialized",
+                json!(true),
+            ),
+            &personal,
+        )
+        .unwrap();
+        let (decoded, aside) = decode_ops(
+            &[forged_trust, forged_label, valid_trust],
+            &keyring,
+            &store,
+            Some,
+        );
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].op.entity_id, crate::trust::KEY_TRUST_UUID);
+        assert!(aside.sealed.is_empty());
     }
 
     #[test]
@@ -410,6 +534,157 @@ mod tests {
         assert!(ops.is_empty() && aside.sealed.len() == 1);
     }
 
+    /// Decision 0008: a contributing kind's ops are marked, and an op served as a contribution
+    /// opens only as a contributing kind, also once a later key revives it.
+    #[test]
+    fn a_contribution_opens_only_as_a_contributing_kind() {
+        crate::testing::register_test_app();
+        let (keyring, _, project) = keys();
+        let store = Store::new(Uuid::nil());
+        let comment = encode_op(
+            &set(EntityKind::Comment, Uuid::new_v4(), "body", json!("hi")),
+            &project,
+        )
+        .unwrap();
+        assert_eq!(comment["access"], "contribute");
+        let mut task = encode_op(
+            &set(EntityKind::Task, Uuid::new_v4(), "title", json!("mine now")),
+            &project,
+        )
+        .unwrap();
+        assert!(task.get("access").is_none());
+        assert_eq!(
+            decode_ops(&[comment.clone(), task.clone()], &keyring, &store, Some)
+                .0
+                .len(),
+            2
+        );
+        task["access"] = json!("contribute");
+        let (ops, _) = decode_ops(&[comment, task.clone()], &keyring, &store, Some);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].op.entity, EntityKind::Comment);
+
+        // Sealed until the project's key arrives, then still refused.
+        let mut store = Store::new(Uuid::nil());
+        let mut later = Keyring::new(
+            crate::crypto::random_bytes(),
+            crate::crypto::random_bytes(),
+            None,
+        );
+        let (_, aside) = decode_ops(&[task], &later, &store, Some);
+        for pending in aside.sealed {
+            store.add_sealed(pending);
+        }
+        later.set_project_key("p1", [9u8; 32]);
+        assert_eq!(
+            crate::scope::revive_locked_values(&mut store, &later, Some("me"), true).0,
+            0
+        );
+        assert!(
+            store.sealed().is_empty(),
+            "forged contribution is dropped during revive"
+        );
+    }
+
+    #[test]
+    fn forged_contribute_deletes_and_public_fields_are_dropped() {
+        crate::testing::register_test_app();
+        let (keyring, _, project) = keys();
+        let mut store = Store::new(Uuid::nil());
+        let task_id = Uuid::new_v4();
+        let comment_id = Uuid::new_v4();
+        let del_ts = Hlc {
+            wall_ms: 20,
+            counter: 0,
+            node: Uuid::nil(),
+        };
+        // Forged contribute delete for a task whose kind is not yet known (deferred across pages).
+        let mut forged_task_del = encode_op(
+            &Operation::delete(EntityKind::Task, task_id, del_ts),
+            &project,
+        )
+        .unwrap();
+        forged_task_del["access"] = json!("contribute");
+        let valid_comment_del = encode_op(
+            &Operation::delete(EntityKind::Comment, comment_id, del_ts),
+            &project,
+        )
+        .unwrap();
+        assert_eq!(valid_comment_del["access"], "contribute");
+
+        let (ops, aside) = decode_ops(
+            &[forged_task_del.clone(), valid_comment_del.clone()],
+            &keyring,
+            &store,
+            Some,
+        );
+        assert!(ops.is_empty());
+        assert_eq!(aside.tombstones.len(), 2);
+        for t in aside.tombstones {
+            store.add_pending_tombstone(t);
+        }
+
+        // Now the task and comment arrive: the forged task delete is dropped, the comment delete applies.
+        let task_set = encode_op(
+            &set(EntityKind::Task, task_id, "title", json!("alive")),
+            &project,
+        )
+        .unwrap();
+        let comment_set = encode_op(
+            &set(EntityKind::Comment, comment_id, "body", json!("gone")),
+            &project,
+        )
+        .unwrap();
+        let (ops, _) = decode_ops(&[task_set.clone(), comment_set], &keyring, &store, Some);
+        for d in ops {
+            store.apply_remote(&d.op);
+        }
+        assert_eq!(
+            store.get(EntityKind::Task, &task_id.to_string()).unwrap()["title"],
+            "alive"
+        );
+        assert!(store
+            .get(EntityKind::Comment, &comment_id.to_string())
+            .is_none());
+
+        // Same-page kindless forged contribute delete is dropped too.
+        let task2 = Uuid::new_v4();
+        let mut forged_same_page = encode_op(
+            &Operation::delete(EntityKind::Task, task2, del_ts),
+            &project,
+        )
+        .unwrap();
+        forged_same_page["access"] = json!("contribute");
+        let task2_set = encode_op(
+            &set(EntityKind::Task, task2, "title", json!("kept")),
+            &project,
+        )
+        .unwrap();
+        let (ops, _) = decode_ops(
+            &[forged_same_page, task2_set],
+            &keyring,
+            &Store::new(Uuid::nil()),
+            Some,
+        );
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].op.change, Change::Set { .. }));
+
+        // Public plaintext field (`blob_sha` on attachment) served with `access: contribute` is dropped.
+        let mut blob = encode_op(
+            &set(
+                EntityKind::Attachment,
+                Uuid::new_v4(),
+                "blob_sha",
+                json!("a".repeat(64)),
+            ),
+            &project,
+        )
+        .unwrap();
+        blob["access"] = json!("contribute");
+        let (ops, _) = decode_ops(&[blob], &keyring, &Store::new(Uuid::nil()), Some);
+        assert!(ops.is_empty());
+    }
+
     #[test]
     fn a_revived_activity_actor_must_be_its_pusher() {
         crate::testing::register_test_app();
@@ -451,6 +726,7 @@ mod tests {
         };
         assert_eq!(actor_of(real), Some(json!("me")));
         assert_eq!(actor_of(forged), None);
+        assert!(store.sealed().is_empty(), "forged actor entry is dropped");
     }
 
     #[test]

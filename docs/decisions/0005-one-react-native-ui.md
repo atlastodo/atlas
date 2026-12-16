@@ -1,5 +1,9 @@
 # 0005: One React Native UI, wrapped in Electron on desktop
 
+> **Superseded.** Since 0.2 the Atlas Todo app is one Flutter app for Android, the web and the
+> Linux desktop, on the Rust client core, and an app's UI is no longer core's to decide: it lives
+> in the app's repository. Kept as the record of the 0.1 choice.
+
 ## Decision
 
 `apps/mobile` is the only UI. It runs natively on Android (and iOS) with Expo, in the browser

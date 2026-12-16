@@ -103,7 +103,7 @@ fn offset_seconds(ms: i64, tz: &TimeZone) -> i64 {
 
 /// The wall-clock parts `ms` shows in the zone; `None` outside the `Date` range.
 pub fn zoned_parts(ms: i64, tz: &TimeZone) -> Option<ZonedParts> {
-    if ms.abs() > MAX_DATE_MS {
+    if !(-MAX_DATE_MS..=MAX_DATE_MS).contains(&ms) {
         return None;
     }
     let local_s = ms.div_euclid(1000) + offset_seconds(ms, tz);
@@ -212,6 +212,7 @@ mod tests {
         assert_eq!(zoned_parts(0, &utc).unwrap().weekday, 4);
         assert_eq!(zoned_parts(-1, &utc).unwrap().second, 59);
         assert!(zoned_parts(MAX_DATE_MS + 1, &utc).is_none());
+        assert!(zoned_parts(i64::MIN, &utc).is_none());
         let far = zoned_parts(MAX_DATE_MS, &ny).unwrap();
         assert_eq!(far.year, 275_760);
     }

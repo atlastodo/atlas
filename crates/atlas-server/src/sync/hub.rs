@@ -86,6 +86,7 @@ pub(super) struct WsTicket {
 pub(super) struct TicketScope {
     pub(super) requested: Option<Vec<String>>,
     pub(super) token_apps: Option<Vec<String>>,
+    pub(super) api_token: bool,
 }
 
 /// One open socket in the registry: its device (the token's `did`) and the handle that closes it.

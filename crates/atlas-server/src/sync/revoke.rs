@@ -110,6 +110,22 @@ pub(crate) async fn revoke_project_ops(
     project_id: Uuid,
 ) -> AppResult<Vec<WireOperation>> {
     let keys = project_keys(tx, user, project_id).await?;
+    let revoked_sealed: Vec<Uuid> = keys
+        .iter()
+        .filter(|(e, _)| e == "todo.sealed")
+        .map(|(_, id)| *id)
+        .collect();
+    if !revoked_sealed.is_empty() {
+        sqlx::query(
+            "INSERT INTO revoked_entities (user_id, entity_id)
+             SELECT $1, id FROM UNNEST($2::uuid[]) AS id
+             ON CONFLICT (user_id, entity_id) DO NOTHING",
+        )
+        .bind(user)
+        .bind(&revoked_sealed)
+        .execute(&mut **tx)
+        .await?;
+    }
     let entities: Vec<&str> = keys.iter().map(|(e, _)| e.as_str()).collect();
     let ids: Vec<Uuid> = keys.iter().map(|(_, id)| *id).collect();
     #[allow(clippy::type_complexity)]

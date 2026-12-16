@@ -287,7 +287,7 @@ async fn setup_project_with_task(
             "POST",
             &format!("/projects/{pid}/members"),
             Some(&owner.token),
-            json!({ "email": member.email, "role": "commenter" }),
+            json!({ "email": member.email, "role": "editor" }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "invite");
@@ -423,7 +423,7 @@ async fn wire_roundtrip_push_pull_and_snapshot_backfill() {
     assert_eq!(
         push_attachment_meta(&router, &bob, &tid, &aid2, &sha, 400).await,
         StatusCode::OK,
-        "a commenter may author attachment ops on the shared project"
+        "a co-member may author attachment ops on the shared project"
     );
 
     // Bob pulls: both attachment sets (his own and the fanned-in one) are in his partition.
@@ -456,7 +456,7 @@ async fn wire_roundtrip_push_pull_and_snapshot_backfill() {
         "POST",
         &format!("/projects/{pid}/members"),
         Some(&alice.token),
-        json!({ "email": bob2.email, "role": "commenter" }),
+        json!({ "email": bob2.email, "role": "editor" }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -634,7 +634,7 @@ async fn download_authorization_and_member_removal_revocation() {
         "POST",
         &format!("/projects/{pid}/members"),
         Some(&alice.token),
-        json!({ "email": bob.email, "role": "commenter" }),
+        json!({ "email": bob.email, "role": "editor" }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "re-invite");
@@ -2062,7 +2062,7 @@ async fn a_shared_projects_blob_stays_bound_to_it() {
         .parse()
         .unwrap();
 
-    // Bob (a commenter) attaches a file in the shared project: bound to it.
+    // Bob (an editor) attaches a file in the shared project: bound to it.
     let shared = unique("shared file");
     let (_, sha) = put(&router, &bob, &shared).await;
     let aid = Uuid::now_v7().to_string();
@@ -2113,4 +2113,64 @@ async fn a_shared_projects_blob_stays_bound_to_it() {
     push_attachment_meta(&router, &carol, &other_task, &c, &mine, 700).await;
     put(&router, &alice, &alices).await;
     assert_eq!(blob_project(&state.pool, &mine).await, Some(pid));
+}
+
+#[tokio::test]
+async fn account_purge_preserves_blobs_bound_to_active_shared_project() {
+    let (state, dir) = make_state().await;
+    let router = drop_router(state.clone());
+    let alice = new_user(&router).await;
+    let bob = new_user(&router).await;
+    let tid = Uuid::now_v7().to_string();
+    let pid: Uuid = setup_project_with_task(&router, &alice, &tid, Some(&bob))
+        .await
+        .parse()
+        .unwrap();
+
+    let shared_bytes = unique("shared attachment stays");
+    let (_, shared_sha) = put(&router, &bob, &shared_bytes).await;
+    let aid = Uuid::now_v7().to_string();
+    assert_eq!(
+        push_attachment_meta(&router, &bob, &tid, &aid, &shared_sha, 300).await,
+        StatusCode::OK
+    );
+    assert_eq!(blob_project(&state.pool, &shared_sha).await, Some(pid));
+
+    let personal_bytes = unique("personal attachment goes");
+    let (_, personal_sha) = put(&router, &bob, &personal_bytes).await;
+
+    sqlx::query(
+        "UPDATE users SET deletion_scheduled_at = now() - make_interval(days => 31) WHERE id = $1",
+    )
+    .bind(bob.id.parse::<Uuid>().unwrap())
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    atlas_server::auth::account_purge::purge_expired_accounts(&state)
+        .await
+        .unwrap();
+
+    let store = BlobStore::from(FsBlobStore::new(dir.to_path_buf()));
+    assert!(!blob_row_exists(&state.pool, &personal_sha).await);
+    assert!(store.read(&personal_sha).await.is_err());
+
+    assert!(blob_row_exists(&state.pool, &shared_sha).await);
+    let uploader: Option<Uuid> =
+        sqlx::query_scalar("SELECT uploader_id FROM blobs WHERE sha256 = $1")
+            .bind(&shared_sha)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(uploader, None);
+    let (status, got) = http_raw(
+        &router,
+        "GET",
+        &format!("/attachments/blobs/{shared_sha}"),
+        Some(&alice.token),
+        Vec::new(),
+        "application/octet-stream",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got, shared_bytes);
 }

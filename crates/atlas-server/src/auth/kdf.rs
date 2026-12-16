@@ -7,7 +7,7 @@
 //! - 1: PBKDF2-HMAC-SHA256 over the UTF-8 password as typed, 600 000 iterations (older accounts).
 //! - 2: Argon2id (RFC 9106, 0x13) over the NFC-normalized password (current).
 //!
-//! The bounds are the client's (`packages/client-core/src/crypto/kdf.ts`); storing anything the
+//! The bounds are the client's (`crates/atlas-client/src/crypto/kdf.rs`); storing anything the
 //! client would refuse would only lock the account.
 
 use serde_json::{json, Value};

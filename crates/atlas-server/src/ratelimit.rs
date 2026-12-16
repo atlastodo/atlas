@@ -125,12 +125,10 @@ impl<K: Eq + Hash + Clone> Windows<K> {
         }
     }
 
-    /// Failures `key` has in its live window, without creating one (absent or expired: 0).
-    fn count(&self, key: &K, now: Instant, window: Duration) -> u32 {
+    fn live(&self, key: &K, now: Instant, window: Duration) -> Option<&Window> {
         self.map
             .get(key)
             .filter(|w| now.duration_since(w.start) < window)
-            .map_or(0, |w| w.count)
     }
 
     /// The live window for `key` at `now`, created or restarted as needed; `None` when the key is
@@ -178,12 +176,22 @@ impl<K: Eq + Hash + Clone> RateLimiter<K> {
 
     /// Record a request from `key` at `now`; true if within the limit. `now` is injected for tests.
     pub fn check(&self, key: K, now: Instant) -> bool {
+        self.check_retry_after(key, now).is_ok()
+    }
+
+    /// Record a request from `key` at `now`; `Err(wait)` when over the limit, with the time until
+    /// the window resets.
+    pub fn check_retry_after(&self, key: K, now: Instant) -> Result<(), Duration> {
         match lock(&self.state).window(key, now, self.window) {
             Some(w) => {
                 w.count += 1;
-                w.count <= self.max
+                if w.count <= self.max {
+                    Ok(())
+                } else {
+                    Err(self.window.saturating_sub(now.duration_since(w.start)))
+                }
             }
-            None => false,
+            None => Err(self.window),
         }
     }
 }
@@ -225,13 +233,41 @@ impl FailureLimiter {
     /// Whether `email` must be refused from `ip` before its credential is checked. Read-only: an
     /// email with no recorded failures is never refused, however full the maps are.
     pub fn is_blocked(&self, email: &str, ip: IpAddr, now: Instant) -> bool {
+        self.retry_after(email, ip, now).is_some()
+    }
+
+    /// How long `email` from `ip` must wait when blocked, or `None` if allowed. Read-only: an
+    /// email with no recorded failures is never refused, however full the maps are.
+    pub fn retry_after(&self, email: &str, ip: IpAddr, now: Instant) -> Option<Duration> {
         let account_cap = self.max_failures.saturating_mul(ACCOUNT_WIDE_FACTOR);
         let email = email.to_owned();
         let pair = (email.clone(), ip);
-        lock(&self.accounts).count(&email, now, self.window) >= account_cap
-            || lock(&self.pairs).count(&pair, now, self.window) >= self.max_failures
-            || lock(&self.unknown_accounts).count(&email, now, self.window) >= account_cap
-            || lock(&self.unknown_pairs).count(&pair, now, self.window) >= self.max_failures
+        let remaining = |w: &Window| self.window.saturating_sub(now.duration_since(w.start));
+        let mut wait: Option<Duration> = None;
+        for rem in [
+            lock(&self.accounts)
+                .live(&email, now, self.window)
+                .filter(|w| w.count >= account_cap)
+                .map(remaining),
+            lock(&self.pairs)
+                .live(&pair, now, self.window)
+                .filter(|w| w.count >= self.max_failures)
+                .map(remaining),
+            lock(&self.unknown_accounts)
+                .live(&email, now, self.window)
+                .filter(|w| w.count >= account_cap)
+                .map(remaining),
+            lock(&self.unknown_pairs)
+                .live(&pair, now, self.window)
+                .filter(|w| w.count >= self.max_failures)
+                .map(remaining),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            wait = Some(wait.map_or(rem, |prev| prev.max(rem)));
+        }
+        wait
     }
 
     /// Count a failed check. `known`: the email belongs to an account. Unknown emails are counted
@@ -371,6 +407,12 @@ impl ClientIp {
     }
 }
 
+/// Round a remaining window duration up to whole seconds (at least 1) for `Retry-After`.
+pub fn retry_after_secs(wait: Duration) -> u64 {
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    secs.max(1)
+}
+
 /// Middleware enforcing the limiter per client IP (429 when over), and recording that IP as a
 /// [`ClientIp`] extension. Auth sub-router only; `ConnectInfo` is optional so a request without
 /// peer info degrades gracefully.
@@ -385,8 +427,8 @@ pub async fn enforce(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0);
     let ip = limit_key(client_ip(req.headers(), peer, rl.trust_forwarded));
-    if !rl.limiter.check(ip, Instant::now()) {
-        return AppError::TooManyRequests.into_response();
+    if let Err(wait) = rl.limiter.check_retry_after(ip, Instant::now()) {
+        return AppError::RateLimited(retry_after_secs(wait)).into_response();
     }
     req.extensions_mut().insert(ClientIp(ip));
     next.run(req).await
@@ -431,8 +473,8 @@ pub async fn enforce_per_user(
     next: Next,
 ) -> Response {
     if let Some(user) = request_subject(req.headers(), &rl.jwt_secret) {
-        if !rl.limiter.check(user, Instant::now()) {
-            return AppError::TooManyRequests.into_response();
+        if let Err(wait) = rl.limiter.check_retry_after(user, Instant::now()) {
+            return AppError::RateLimited(retry_after_secs(wait)).into_response();
         }
     }
     next.run(req).await

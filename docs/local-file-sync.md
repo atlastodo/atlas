@@ -1,6 +1,6 @@
 # Syncing local-only mode through a file (planned)
 
-Status: scaffolding only. Nothing here is wired into a client yet.
+Status: planned. The 0.1 TypeScript client core had scaffolding for it; 0.2 has none yet.
 
 Local-only mode keeps a user's data on one device. Some people want it on several devices
 without an Atlas account or server. They already have a sync service: Nextcloud, iCloud Drive,
@@ -28,9 +28,9 @@ When two devices write at about the same time, one of two things happens:
   (`FileSyncTarget.readConflictCopies`), merges them in, and deletes them once its own write
   contains their ops.
 
-## What exists
+## What existed (0.1)
 
-`packages/client-core/src/opLogFile.ts`:
+`opLogFile.ts` in the 0.1 `@atlastodo/client-core`, to port:
 
 - `OpLogFile`, the file format: `{ "format": "atlas-oplog", "version": 1, "ops": [...] }`. The
   ops are ordered by HLC, so a sync service that diffs files sees unchanged history as unchanged.

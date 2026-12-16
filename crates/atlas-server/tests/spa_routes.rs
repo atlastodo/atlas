@@ -138,41 +138,30 @@ async fn without_a_static_dir_admin_paths_are_api_only() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// Hashed build output (`/_expo/*`, `/assets/*`) is cached forever, so a missing file there must be
-/// a 404: answering with the SPA would pin index.html in the browser cache as that "asset" for a
-/// year. Client routes still fall back to the SPA.
+/// A missing file under `/assets/` is a stale URL: a 404, not the app's index.html, which the
+/// browser would otherwise take as that asset. Client routes still fall back to the app.
 #[tokio::test]
-async fn a_missing_hashed_asset_is_a_404_not_the_spa() {
+async fn a_missing_asset_is_a_404_not_the_spa() {
     let dir = static_dir();
-    std::fs::create_dir_all(dir.join("_expo/static/js/web")).unwrap();
-    std::fs::write(dir.join("_expo/static/js/web/entry-abc.js"), "run()").unwrap();
+    std::fs::create_dir_all(dir.join("assets/locales")).unwrap();
+    std::fs::write(dir.join("assets/locales/en.json"), "{}").unwrap();
     let app = router(Some(dir.clone()));
     let send = |uri: &str| {
         app.clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
     };
 
-    let found = send("/_expo/static/js/web/entry-abc.js").await.unwrap();
+    let found = send("/assets/locales/en.json").await.unwrap();
     assert_eq!(found.status(), StatusCode::OK);
     assert_eq!(
         found.headers()["cache-control"],
-        "public, max-age=31536000, immutable"
+        "no-cache, must-revalidate"
     );
 
-    for missing in [
-        "/_expo/static/js/web/entry-old.js",
-        "/assets/icon.0123abcd.png",
-    ] {
-        let res = send(missing).await.unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{missing}");
-        assert_eq!(
-            res.headers()["cache-control"],
-            "no-cache, must-revalidate",
-            "{missing}"
-        );
-        let body = res.into_body().collect().await.unwrap().to_bytes();
-        assert!(!body.starts_with(b"<html>"), "{missing} served the SPA");
-    }
+    let res = send("/assets/locales/xx.json").await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(!body.starts_with(b"<html>"), "served the SPA");
 
     let (status, body) = get(&app, "GET", "/inbox/today", &[]).await;
     assert_eq!(status, StatusCode::OK);

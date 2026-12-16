@@ -296,6 +296,16 @@ fn signed_project_key_deliveries_open_shared_content() {
         } else {
             assert_eq!(title["__enc"], 2, "the value stays locked");
             assert!(s.keyring.project_key(&project, &key_id).is_none());
+            // C6: a delivery whose signature failed must not poison TOFU identity or PQ pins.
+            let trust = atlas_client::trust::read_key_trust(&s.store);
+            assert!(
+                !trust.identities.contains_key(owner),
+                "bad signature must not pin identity"
+            );
+            assert!(
+                !trust.pq_identities.contains_key(owner),
+                "bad signature must not pin PQ identity"
+            );
             // Writes to a shared project without its key wait.
             s.store.set(EntityKind::Task, &task, "notes", json!("n"));
             let err = s.push().unwrap_err();

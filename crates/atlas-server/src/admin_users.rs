@@ -321,6 +321,8 @@ async fn delete_user(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    crate::auth::api_tokens::revoke_all(&mut *tx, id).await?;
+    crate::auth::drop_passkeys(&mut tx, id).await?;
     audit::record(
         &mut *tx,
         admin.user_id,

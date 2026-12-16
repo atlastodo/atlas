@@ -1,5 +1,5 @@
 {
-  description = "Atlas: the local-first sync server (package and NixOS module) and the pinned Atlas Todo web build";
+  description = "Atlas: the local-first sync server (package and NixOS module)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -7,13 +7,6 @@
     # devenv.yaml follows this input and nixpkgs, so the dev shell uses the same pins.
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    # No build here uses it since the todo app moved to atlastodo/atlas-todo. Kept so existing
-    # `inputs.atlas.inputs.bun2nix.follows` overrides and the `nix:bun-lock` devenv script keep
-    # working.
-    bun2nix = {
-      url = "github:nix-community/bun2nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -33,8 +26,8 @@
       ];
       forAllSystems = lib.genAttrs systems;
 
-      # The workspace version is the single source of truth: version:bump keeps
-      # Cargo.toml in lockstep with package.json, so no bump step is needed here.
+      # The workspace version is the single source of truth (version:bump sets it), so no bump step
+      # is needed here.
       version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       # Adds atlas-server to a package set.

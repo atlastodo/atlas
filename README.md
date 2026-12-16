@@ -6,12 +6,15 @@
 ![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/atlastodo/atlas/badge)](https://scorecard.dev/viewer/?uri=github.com/atlastodo/atlas)
 
-Atlas is the self-hostable, end-to-end-encrypted core behind
+Atlas is a self-hostable, end-to-end-encrypted sync backend, and the core behind
 [Atlas Todo](https://github.com/atlastodo/atlas-todo): the sync server you run (Rust +
-PostgreSQL), the client core the apps are built on, and an `atlas` command-line tool. Your data is
-encrypted on your devices; the server stores and relays it without being able to read it. Clients
-work fully offline, merge edits per field when they reconnect, and can share encrypted projects
-with other people on the same server.
+PostgreSQL) and the client core apps are built on. Data is encrypted on your devices; the server
+stores and relays it without being able to read it. Clients work fully offline, merge edits per
+field when they reconnect, and can share encrypted projects with other people on the same server.
+
+Core is generic: it knows no app's rules. An app describes itself in an app definition (its kinds
+of entity, which of them belong to a shared project, which fields the server may read, and what a
+commenter may add), and the server enforces that without ever seeing the content.
 
 > **Status: pre-1.0.** Only the latest release gets fixes, and the sync protocol still changes:
 > keep clients and server on recent versions. The encryption has not been independently audited;
@@ -31,9 +34,10 @@ its [self-hosting guide](https://github.com/atlastodo/atlas-todo/blob/main/docs/
   passkeys and the admin API, shipped as the `ghcr.io/atlastodo/atlas` image and as a NixOS
   module. It serves no app of its own: an app's web build is served by pointing `STATIC_DIR` at
   it, which the Atlas Todo image does.
-- **The client core**, in TypeScript (`@atlastodo/client-core` and `@atlastodo/sdk` on npm and
-  on each release) and in Rust (`crates/atlas-client`): the local store, sync client, end-to-end
-  encryption, app definitions and API-token sessions, kept in agreement by shared test vectors.
+- **The client core**, in Rust (`crates/atlas-client`): the sync protocol, end-to-end
+  encryption, app definitions and API-token sessions. The apps load it through
+  `crates/atlas-bridge`, attached to each release for Android, Linux and the web, and reach it
+  from Dart through the packages in `dart/` (`atlas_core`, `atlas_client`, `atlas_sdk`).
   It is app-agnostic: each app's rules and command line live in the app's repository, on this
   core (Atlas Todo's `atlas-todo` CLI, Atlas Journal's `atlas-journal`, Atlas Vault's
   `atlas-vault` and its SecretSpec provider). See [docs/integrations.md](./docs/integrations.md).
@@ -44,7 +48,7 @@ its [self-hosting guide](https://github.com/atlastodo/atlas-todo/blob/main/docs/
 flowchart TB
   apps["Atlas Todo apps<br/>(atlastodo/atlas-todo)"]
   cli["the apps' CLIs<br/>(atlas-todo, atlas-journal, atlas-vault)"]
-  core["packages/client-core<br/>local store (SQLite / IndexedDB), sync client, E2EE"]
+  core["dart/atlas_client<br/>sync client, on crates/atlas-bridge (E2EE)"]
   rclient["crates/atlas-client<br/>Rust client core"]
   server["crates/atlas-server (Axum)"]
   atlascore["crates/atlas-core<br/>pure Rust: HLC and op types"]
@@ -97,20 +101,20 @@ Signing up never makes anyone an admin. Create your account, then promote it:
 docker compose exec server atlas-server promote you@example.com
 ```
 
-The admin panel is the Admin section of the todo web app's Settings, shown to admins only; the
+The admin panel is an app's admin screen over the admin API (Atlas Todo: Settings → Admin, shown to admins only); the
 admin API is in [docs/self-hosting.md](./docs/self-hosting.md#accounts-and-admins).
 
 [docs/self-hosting.md](./docs/self-hosting.md) has the full settings reference, reverse-proxy
 examples, backups, upgrades and closing registration.
 
 Docker (with compose) is the supported way to run the server; the NixOS module is maintained on a
-best-effort basis. The Android, desktop and iOS apps sign in to any server from the _Server URL_
-field on their sign-in screen; see [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo).
+best-effort basis. The Android and desktop apps sign in to any server from the _Server_ field on
+their sign-in screen; see [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo).
 
 ## Getting help
 
 - Questions, self-hosting help and ideas: [Discussions](https://github.com/atlastodo/atlas/discussions).
-- Bugs and concrete feature requests for the server, CLI and packages:
+- Bugs and concrete feature requests for the server and the client core:
   [Issues](https://github.com/atlastodo/atlas/issues/new/choose). App bugs (UI, Android, desktop,
   accessibility) go to [atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo/issues).
 - Vulnerabilities: privately, as [SECURITY.md](./SECURITY.md) describes, never in a public issue.
@@ -120,7 +124,7 @@ to expect, and [ROADMAP.md](./ROADMAP.md) where the project is heading.
 
 ## Development
 
-The dev environment is [devenv](https://devenv.sh) (Nix). It provides Rust, Node 26, Bun and
+The dev environment is [devenv](https://devenv.sh) (Nix). It provides Rust, Dart, Node and
 PostgreSQL.
 
 ```sh
@@ -130,7 +134,7 @@ devenv up              # start PostgreSQL (in its own terminal)
 db:migrate
 dev                    # the server with live reload (STATIC_DIR=<dir> also serves a web app)
 test:all               # all test suites
-lint                   # rustfmt, clippy and TypeScript checks
+lint                   # rustfmt, clippy and dart format checks
 ```
 
 [CONTRIBUTING.md](./CONTRIBUTING.md) covers the setup (including one without Nix), the test runners,
@@ -142,8 +146,9 @@ Your password never leaves your device. The client derives a login hash for the 
 that unlocks your encryption keys. Field values are encrypted with AES-256-GCM before they sync,
 and shared projects use a per-project key sealed to each member's public key.
 
-The server sees who you are, which entities exist, when they change and a few plaintext routing
-fields such as a task's project id. It cannot read titles, notes, names or attachment contents.
+The server sees who you are, which shared project an item belongs to (none for personal items),
+when entities change, and attachment blob hashes. It cannot read item types, field names, titles,
+notes, names or attachment contents.
 A 24-word recovery phrase, shown at signup, is the only way back if you forget your password.
 On servers that enable them, passkeys (with the WebAuthn PRF extension) can sign in and unlock your
 data too, next to a password or instead of one.
@@ -158,12 +163,12 @@ There is no telemetry, analytics or crash reporting: the server talks to nothing
 ```
 crates/atlas-core     Rust: HLC and op log types (pure, no I/O)
 crates/atlas-server   Rust: Axum HTTP + WebSocket API over PostgreSQL (sqlx)
-crates/atlas-client   Rust: headless client (E2EE, sync, app definitions) at parity with the TS core
+crates/atlas-client   Rust: client core (E2EE, sync, app definitions)
+crates/atlas-bridge   Rust: the client core as a C ABI and WebAssembly, which the apps load
 migrations/           sqlx migrations, the source of truth for the schema
-packages/client-core  TS: local store, sync client, E2EE
-packages/sdk          TS: headless client for integrations, signed in with an API token
-manifests/            JSON app manifests (entity kinds, plaintext fields), bundled by server and clients
-test-vectors/         JSON fixtures shared by the Rust and TypeScript tests
+dart/                 Dart: atlas_core (the bridge binding), atlas_client (sync client), atlas_sdk
+manifests/            JSON app manifests (the kinds and fields the server reads), bundled by server and clients
+test-vectors/         JSON fixtures shared by the Rust and Dart tests
 docker/               Dockerfile and the compose stack (included by compose.yaml)
 nix/                  Nix packages, the NixOS server module and its VM test
 docs/                 Self-hosting, architecture, integration and release guides

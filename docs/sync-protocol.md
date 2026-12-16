@@ -106,6 +106,14 @@ A delete has `"op": "delete"` and no `field` or `value`.
 - `ts` is a hybrid logical clock stamp. `counter` is at most 65535; a clock that would pass it
   moves to the next millisecond instead. `wall_ms` may be at most five minutes ahead of the
   server's clock.
+- `access` is the op's access class, `"contribute"` or left out for `"edit"`
+  ([decision 0008](./decisions/0008-access-classes.md)); the client takes it from the app
+  definition of the real kind. In a shared project the server refuses an `edit` op from a
+  commenter, and a commenter's `contribute` op on an entity another account first pushed as a
+  contribution or that already exists. The first `contribute` op of an entity pins it as a
+  contribution with its pusher as author, and in what the server serves every op of a pinned
+  entity carries `"access": "contribute"`, whatever its pusher sent. A client drops an op marked
+  `contribute` whose real kind is `edit` in its app definition. Discovery lists `access_classes`.
 - In what the server serves, every op also carries `pushed_by`: the account that pushed it, or
   `null` for the server's own ops. A client drops an `activity` whose `actor_id` is not its
   `pushed_by`.
@@ -169,7 +177,12 @@ Errors:
   local clock back to the newest of these, then retry. Ops at or below the limit keep their
   stamps: an earlier push whose response was lost may have stored them.
 - Other `400`, `403` (no permission for an op's project) and `413` (body too large) are
-  permanent for that batch. Nothing was applied. Split the batch to find the op at fault.
+  permanent for that batch. Nothing was applied. Split the batch to find the op at fault. The
+  clients then take that op out of the queue, undo it on the device (the merged state is rebuilt
+  from a snapshot with the rest of the queue on top) and keep it in a list of rejected changes the
+  user can see and dismiss (at most 50), so it never blocks the ops behind it. A `403` that is
+  about the account rather than the ops (one with a `code`, `account_scheduled_deletion`,
+  `account_disabled`), and `401`, `429` and `5xx`, are not permanent: the batch stays queued.
 
 ### `GET /sync/pull?since=<seq>&limit=<n>`
 

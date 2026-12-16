@@ -113,6 +113,9 @@ pub struct SealedPending {
     /// Absent in state saved before it was kept, which then fails that check.
     #[serde(default)]
     pub pushed_by: Option<String>,
+    /// The access class the server served the op with (decision 0008).
+    #[serde(default)]
+    pub access: atlas_core::Access,
 }
 
 /// A sealed value opened by [`Store::revive_sealed`]'s callback.
@@ -123,6 +126,28 @@ pub struct OpenedSealed {
     pub value: Value,
     pub key_id: String,
     pub scope: crate::crypto::KeyScope,
+}
+
+/// Outcome of trying to open one [`SealedPending`] entry.
+#[derive(Debug, Clone)]
+pub enum SealedOutcome {
+    /// Decrypted and accepted.
+    Opened(OpenedSealed),
+    /// Key not held yet (keep for a later revive).
+    Keep,
+    /// Decrypted and rejected as forged/invalid (drop permanently).
+    Drop,
+}
+
+/// A delete of an entity whose kind was not known yet, kept until the entity arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTombstone {
+    pub entity_id: String,
+    pub ts: Hlc,
+    pub op: Uuid,
+    /// The access class the server served the delete with (decision 0008).
+    #[serde(default)]
+    pub access: atlas_core::Access,
 }
 
 pub type Clock = Box<dyn Fn() -> u64 + Send>;
@@ -138,7 +163,7 @@ pub struct Store {
     applied: HashSet<Uuid>,
     acknowledged: Option<Hlc>,
     sealed: Vec<SealedPending>,
-    pending_tombstones: HashMap<String, (Hlc, Uuid)>,
+    pending_tombstones: HashMap<(String, atlas_core::Access), (Hlc, Uuid)>,
 }
 
 /// The entity id an op names, as a lowercase UUID string.
@@ -213,6 +238,9 @@ impl Store {
     }
 
     fn note_acknowledged(&mut self, ts: Hlc) {
+        if ts.wall_ms > self.now() + MAX_CLOCK_DRIFT_MS {
+            return;
+        }
         if self.acknowledged.is_none_or(|a| ts > a) {
             self.acknowledged = Some(ts);
         }
@@ -305,7 +333,16 @@ impl Store {
             return false;
         }
         let id = op_entity_id(op);
-        let pending = self.pending_tombstones.get(&id).copied();
+        let mut pending: Option<(Hlc, Uuid)> = None;
+        for access in [atlas_core::Access::Edit, atlas_core::Access::Contribute] {
+            if let Some((ts, del_op)) = self.pending_tombstones.remove(&(id.clone(), access)) {
+                if !crate::apps::forged_access(&op.entity, access)
+                    && pending.is_none_or(|(p_ts, _)| ts > p_ts)
+                {
+                    pending = Some((ts, del_op));
+                }
+            }
+        }
         let kind = self.kind_mut(&op.entity);
         if !kind.by_id.contains_key(&id) {
             kind.order.push(id.clone());
@@ -316,6 +353,12 @@ impl Store {
                 ..EntityState::default()
             };
             kind.by_id.insert(id.clone(), state);
+        } else if let Some((ts, del_op)) = pending {
+            let state = kind.by_id.get_mut(&id).expect("exists");
+            if state.deleted.is_none_or(|d| ts > d) {
+                state.deleted = Some(ts);
+                state.deleted_op = Some(del_op);
+            }
         }
         let state = kind.by_id.get_mut(&id).expect("just inserted");
         match &op.change {
@@ -398,6 +441,18 @@ impl Store {
             .map(|f| &f.value)
     }
 
+    /// The winning value and HLC stamp of a field, hidden by a tombstone or not.
+    pub fn raw_field_with_ts(
+        &self,
+        entity: impl AsRef<str>,
+        id: &str,
+        field: &str,
+    ) -> Option<(&Value, Hlc)> {
+        self.state(entity.as_ref(), id)?
+            .field(field)
+            .map(|f| (&f.value, f.ts))
+    }
+
     /// The stamp of a visible field.
     pub fn field_ts(&self, entity: impl AsRef<str>, id: &str, field: &str) -> Option<Hlc> {
         let state = self.state(entity.as_ref(), id)?;
@@ -472,17 +527,31 @@ impl Store {
     }
 
     /// Keep a delete of an entity whose kind is not known yet, for the entity to take over.
-    pub fn add_pending_tombstone(&mut self, id: &str, ts: Hlc, op: Uuid) {
-        if !self.applied.insert(op) {
+    pub fn add_pending_tombstone(&mut self, tombstone: PendingTombstone) {
+        if !self.applied.insert(tombstone.op) {
             return;
         }
+        let key = (tombstone.entity_id, tombstone.access);
         let entry = self
             .pending_tombstones
-            .entry(id.to_owned())
-            .or_insert((ts, op));
-        if ts > entry.0 {
-            *entry = (ts, op);
+            .entry(key)
+            .or_insert((tombstone.ts, tombstone.op));
+        if tombstone.ts > entry.0 {
+            *entry = (tombstone.ts, tombstone.op);
         }
+    }
+
+    /// Tombstones of entities whose kind is not known yet.
+    pub fn pending_tombstones(&self) -> Vec<PendingTombstone> {
+        self.pending_tombstones
+            .iter()
+            .map(|((entity_id, access), (ts, op))| PendingTombstone {
+                entity_id: entity_id.clone(),
+                ts: *ts,
+                op: *op,
+                access: *access,
+            })
+            .collect()
     }
 
     /// Keep a value no key here opened; the newest per wire kind, entity and tag.
@@ -507,12 +576,26 @@ impl Store {
         &mut self,
         mut open: impl FnMut(&SealedPending) -> Option<OpenedSealed>,
     ) -> Vec<(OpenedSealed, String, Hlc)> {
+        self.revive_sealed_checked(|p| match open(p) {
+            Some(opened) => SealedOutcome::Opened(opened),
+            None => SealedOutcome::Keep,
+        })
+    }
+
+    /// Open the values kept sealed with `open`, dropping entries rejected as forged/invalid.
+    pub fn revive_sealed_checked(
+        &mut self,
+        mut open: impl FnMut(&SealedPending) -> SealedOutcome,
+    ) -> Vec<(OpenedSealed, String, Hlc)> {
         let mut revived = Vec::new();
         let mut kept = Vec::new();
         for pending in std::mem::take(&mut self.sealed) {
             match open(&pending) {
-                Some(opened) => revived.push((opened, pending.entity_id, pending.ts)),
-                None => kept.push(pending),
+                SealedOutcome::Opened(opened) => {
+                    revived.push((opened, pending.entity_id, pending.ts))
+                }
+                SealedOutcome::Keep => kept.push(pending),
+                SealedOutcome::Drop => {}
             }
         }
         self.sealed = kept;
@@ -536,6 +619,7 @@ impl Store {
     pub fn reset_synced(&mut self) {
         self.entities.clear();
         self.applied.clear();
+        self.acknowledged = None;
         self.sealed.clear();
         self.pending_tombstones.clear();
         for op in self.outbox.clone() {
@@ -683,6 +767,9 @@ impl Store {
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    return js_sys::Date::now() as u64;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

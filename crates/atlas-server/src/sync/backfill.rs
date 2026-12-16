@@ -206,28 +206,117 @@ pub(crate) async fn accept_backfill_ops(
         keys
     };
 
+    // Mirror `bind_to_recipients` in `push.rs`: skip any sealed entity the joiner already holds
+    // personally (`scope IS NULL`, e.g. `keyTrustId`) or in another project
+    // (`scope != project_id`), unless a move previously revoked it from them.
+    let sealed_ids: Vec<Uuid> = keys
+        .iter()
+        .filter(|(e, _)| e == "todo.sealed")
+        .map(|(_, id)| *id)
+        .collect();
+    let held_elsewhere: HashSet<Uuid> = if sealed_ids.is_empty() {
+        HashSet::new()
+    } else {
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.entity_id
+               FROM entity_scopes s
+              WHERE s.user_id = $1
+                AND s.entity = 'todo.sealed'
+                AND s.entity_id = ANY($2)
+                AND s.scope IS DISTINCT FROM $3
+                AND NOT EXISTS (
+                    SELECT 1 FROM revoked_entities v
+                     WHERE v.user_id = s.user_id AND v.entity_id = s.entity_id
+                )",
+        )
+        .bind(member)
+        .bind(&sealed_ids)
+        .bind(project_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter().collect()
+    };
+
     let mut out: Vec<WireOperation> = Vec::new();
     for key in &keys {
+        if key.0 == "todo.sealed" && held_elsewhere.contains(&key.1) {
+            continue;
+        }
         if let Some(key_ops) = ops.remove(key) {
-            out.extend(key_ops);
+            out.extend(filter_backfill_ops(key_ops, project_id));
         }
     }
-    let owner_tombs: HashMap<EntityKey, Hlc> = out
+    let rewrites = rewrite_above_floors(&out, &floors);
+    out.extend(rewrites);
+    Ok(out)
+}
+
+/// Drops protocol-7 `Set` ops whose scope is not `project_id` (personal DEK rows from before
+/// first share, or superseded rows from another project before a move) so a joining member never
+/// receives ciphertext from another scope that would stay permanently locked. For `todo.project`,
+/// unscoped rows (`scope: None`) are kept only when no `scope: Some(project_id)` row exists yet
+/// (a project shared before rescoping).
+fn filter_backfill_ops(ops: Vec<WireOperation>, project_id: Uuid) -> Vec<WireOperation> {
+    let has_scoped_project = ops.iter().any(|op| {
+        op.entity == atlas_core::WireKind::TodoProject
+            && matches!(op.change, Change::Set { .. })
+            && op.scope == Some(project_id)
+    });
+    ops.into_iter()
+        .filter(|op| match (op.entity, &op.change) {
+            (atlas_core::WireKind::TodoSealed, Change::Set { .. }) => op.scope == Some(project_id),
+            (atlas_core::WireKind::TodoProject, Change::Set { .. }) => {
+                if has_scoped_project {
+                    op.scope == Some(project_id)
+                } else {
+                    op.scope.is_none() || op.scope == Some(project_id)
+                }
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// Rewrites visible `Set` ops at or below a member's prior tombstone `floor` above `floor`,
+/// preserving their relative HLC order so superseded field tags from earlier project keys never
+/// tie with or beat newer rotated tags on the re-joining member.
+fn rewrite_above_floors(
+    ops: &[WireOperation],
+    floors: &HashMap<EntityKey, Hlc>,
+) -> Vec<WireOperation> {
+    let owner_tombs: HashMap<EntityKey, Hlc> = ops
         .iter()
         .filter(|op| matches!(op.change, Change::Delete))
         .map(|op| ((entity_str(op.entity).to_string(), op.entity_id), op.ts))
         .collect();
-    let mut rewrites = Vec::new();
-    for op in &out {
-        let Change::Set { field, value } = &op.change else {
+    let mut to_rewrite: HashMap<EntityKey, Vec<&WireOperation>> = HashMap::new();
+    for op in ops {
+        if !matches!(op.change, Change::Set { .. }) {
             continue;
-        };
+        }
         let key = (entity_str(op.entity).to_string(), op.entity_id);
         let Some(&floor) = floors.get(&key) else {
             continue;
         };
         let shown = owner_tombs.get(&key).is_none_or(|tomb| op.ts > *tomb);
         if shown && op.ts <= floor {
+            to_rewrite.entry(key).or_default().push(op);
+        }
+    }
+    let mut rewrites = Vec::new();
+    for (key, mut key_ops) in to_rewrite {
+        let floor = floors[&key];
+        key_ops.sort_by_key(|op| op.ts);
+        let mut cursor = floor;
+        let mut last_orig: Option<Hlc> = None;
+        for op in key_ops {
+            let Change::Set { field, value } = &op.change else {
+                continue;
+            };
+            if last_orig != Some(op.ts) {
+                cursor = successor_hlc(cursor);
+                last_orig = Some(op.ts);
+            }
             // The value stays bound to its scope and keeps its pusher (an activity's actor).
             rewrites.push(WireOperation {
                 pushed_by: op.pushed_by,
@@ -237,11 +326,151 @@ pub(crate) async fn accept_backfill_ops(
                     op.scope,
                     field,
                     value.clone(),
-                    successor_hlc(floor),
+                    cursor,
                 )
             });
         }
     }
-    out.extend(rewrites);
-    Ok(out)
+    rewrites
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atlas_core::WireKind;
+    use serde_json::json;
+
+    #[test]
+    fn backfill_rewrite_preserves_order_across_rotated_field_tags() {
+        let entity_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        let node = Uuid::now_v7();
+        let t_old = Hlc {
+            wall_ms: 100,
+            counter: 0,
+            node,
+        };
+        let t_new = Hlc {
+            wall_ms: 200,
+            counter: 0,
+            node,
+        };
+        let floor = Hlc {
+            wall_ms: 300,
+            counter: 0,
+            node,
+        };
+
+        let other_project = Uuid::now_v7();
+        let tag_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tag_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let tag_foreign = "cccccccccccccccccccccccccccccccc";
+
+        let raw = vec![
+            WireOperation::set(
+                WireKind::TodoSealed,
+                entity_id,
+                Some(project_id),
+                tag_old,
+                json!({"v": "old_key"}),
+                t_old,
+            ),
+            WireOperation::set(
+                WireKind::TodoSealed,
+                entity_id,
+                Some(project_id),
+                tag_new,
+                json!({"v": "new_key"}),
+                t_new,
+            ),
+            WireOperation::set(
+                WireKind::TodoSealed,
+                entity_id,
+                Some(other_project),
+                tag_foreign,
+                json!({"v": "other_project"}),
+                t_old,
+            ),
+            WireOperation::set(
+                WireKind::TodoSealed,
+                entity_id,
+                None,
+                tag_foreign,
+                json!({"v": "personal_dek"}),
+                t_old,
+            ),
+        ];
+        let ops = filter_backfill_ops(raw, project_id);
+        assert_eq!(
+            ops.len(),
+            2,
+            "foreign-scoped and personal rows must not leak into backfill"
+        );
+        let mut floors = HashMap::new();
+        floors.insert(("todo.sealed".to_string(), entity_id), floor);
+
+        let rewritten = rewrite_above_floors(&ops, &floors);
+        assert_eq!(rewritten.len(), 2);
+        let ts_old = rewritten
+            .iter()
+            .find(|o| matches!(&o.change, Change::Set { field, .. } if field.as_str() == tag_old))
+            .unwrap()
+            .ts;
+        let ts_new = rewritten
+            .iter()
+            .find(|o| matches!(&o.change, Change::Set { field, .. } if field.as_str() == tag_new))
+            .unwrap()
+            .ts;
+        assert!(ts_old > floor);
+        assert!(
+            ts_new > ts_old,
+            "newer rotated field must still outrank older field after backfill"
+        );
+    }
+
+    #[test]
+    fn filter_backfill_keeps_unscoped_project_until_rescoped() {
+        let project_id = Uuid::now_v7();
+        let node = Uuid::now_v7();
+        let ts = Hlc {
+            wall_ms: 100,
+            counter: 0,
+            node,
+        };
+        let unscoped = vec![WireOperation::set(
+            WireKind::TodoProject,
+            project_id,
+            None,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            json!({"v": "pre_rescope"}),
+            ts,
+        )];
+        assert_eq!(filter_backfill_ops(unscoped, project_id).len(), 1);
+
+        let rescoped = vec![
+            WireOperation::set(
+                WireKind::TodoProject,
+                project_id,
+                None,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                json!({"v": "personal_dek"}),
+                ts,
+            ),
+            WireOperation::set(
+                WireKind::TodoProject,
+                project_id,
+                Some(project_id),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                json!({"v": "project_key"}),
+                Hlc {
+                    wall_ms: 101,
+                    counter: 0,
+                    node,
+                },
+            ),
+        ];
+        let filtered = filter_backfill_ops(rescoped, project_id);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].scope, Some(project_id));
+    }
 }

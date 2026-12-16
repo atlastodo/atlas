@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::admin::AdminUser;
@@ -49,6 +50,18 @@ const MAX_BREADCRUMB_CODE_LEN: usize = 64;
 pub const MAX_STORED_REPORTS: i64 = 1000;
 const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
 const DEFAULT_LIST_LIMIT: i64 = 50;
+/// Millisecond timestamp bounds (`0001-01-01T00:00:00Z` through `9999-12-31T23:59:59.999Z`), well
+/// within both `time::OffsetDateTime` and PostgreSQL `TIMESTAMPTZ`.
+const MIN_TIMESTAMP_MS: i64 = -62_135_596_800_000;
+const MAX_TIMESTAMP_MS: i64 = 253_402_300_799_999;
+
+fn parse_timestamp_ms(field: &str, ms: i64) -> AppResult<OffsetDateTime> {
+    if !(MIN_TIMESTAMP_MS..=MAX_TIMESTAMP_MS).contains(&ms) {
+        return Err(AppError::BadRequest(format!("{field} is out of range")));
+    }
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| AppError::BadRequest(format!("{field} is out of range")))
+}
 
 /// Truncate to at most `max` bytes without splitting a UTF-8 code point (`String::truncate`
 /// would panic off a char boundary and 500 the crash reporter).
@@ -161,19 +174,20 @@ pub struct ReportView {
     pub resolved_at_ms: Option<i64>,
 }
 
-// Timestamps go out as Unix milliseconds like every other wire timestamp.
+// Timestamps go out as floored Unix milliseconds so `before_ms` pagination never rounds a row's
+// timestamp up past itself and loops.
 const SUMMARY_COLUMNS: &str = "r.id, r.user_id, u.email AS user_email, r.kind, r.message, \
      r.app_version, r.platform, r.os_version, r.route, \
-     (EXTRACT(EPOCH FROM r.occurred_at) * 1000)::BIGINT AS occurred_at_ms, \
-     (EXTRACT(EPOCH FROM r.created_at) * 1000)::BIGINT AS created_at_ms, \
-     (EXTRACT(EPOCH FROM r.resolved_at) * 1000)::BIGINT AS resolved_at_ms";
+     FLOOR(EXTRACT(EPOCH FROM r.occurred_at) * 1000)::BIGINT AS occurred_at_ms, \
+     FLOOR(EXTRACT(EPOCH FROM r.created_at) * 1000)::BIGINT AS created_at_ms, \
+     FLOOR(EXTRACT(EPOCH FROM r.resolved_at) * 1000)::BIGINT AS resolved_at_ms";
 
 const FULL_COLUMNS: &str = "r.id, r.user_id, u.email AS user_email, r.kind, r.message, r.stack, \
      r.description, r.app_version, r.platform, r.os_version, r.route, r.device_id, r.diagnostics, \
      r.breadcrumbs, \
-     (EXTRACT(EPOCH FROM r.occurred_at) * 1000)::BIGINT AS occurred_at_ms, \
-     (EXTRACT(EPOCH FROM r.created_at) * 1000)::BIGINT AS created_at_ms, \
-     (EXTRACT(EPOCH FROM r.resolved_at) * 1000)::BIGINT AS resolved_at_ms";
+     FLOOR(EXTRACT(EPOCH FROM r.occurred_at) * 1000)::BIGINT AS occurred_at_ms, \
+     FLOOR(EXTRACT(EPOCH FROM r.created_at) * 1000)::BIGINT AS created_at_ms, \
+     FLOOR(EXTRACT(EPOCH FROM r.resolved_at) * 1000)::BIGINT AS resolved_at_ms";
 
 /// Reject only what is structurally broken; length is handled by truncation.
 fn validate(req: &CreateReportRequest) -> AppResult<()> {
@@ -206,6 +220,7 @@ async fn create_report(
     Json(req): Json<CreateReportRequest>,
 ) -> AppResult<StatusCode> {
     validate(&req)?;
+    let occurred_at = parse_timestamp_ms("occurred_at", req.occurred_at)?;
 
     let message = truncate_utf8(req.message, MAX_MESSAGE_LEN);
     let stack = truncate_opt(req.stack, MAX_STACK_LEN);
@@ -225,11 +240,13 @@ async fn create_report(
     };
 
     let mut tx = state.pool.begin().await?;
+    // Resolve `user_id` against `users` so a still-valid JWT for a purged account degrades to an
+    // anonymous report instead of failing `bug_reports_user_id_fkey` with 500.
     sqlx::query(
         "INSERT INTO bug_reports
             (id, user_id, kind, message, stack, description, app_version, platform, os_version,
              route, device_id, diagnostics, breadcrumbs, occurred_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, to_timestamp($14 / 1000.0))
+         VALUES ($1, (SELECT id FROM users WHERE id = $2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(req.id)
@@ -245,7 +262,7 @@ async fn create_report(
     .bind(&device_id)
     .bind(diagnostics)
     .bind(Value::Array(breadcrumbs))
-    .bind(req.occurred_at)
+    .bind(occurred_at)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -279,6 +296,9 @@ struct ListQuery {
     limit: Option<i64>,
     #[serde(default)]
     before_ms: Option<i64>,
+    /// Optional tiebreaker paired with `before_ms` when multiple reports share a millisecond.
+    #[serde(default)]
+    before_id: Option<Uuid>,
 }
 
 /// `GET /admin/reports`: newest-first, optionally filtered by resolved state, keyset-paginated.
@@ -287,19 +307,30 @@ async fn list_reports(
     _admin: AdminUser,
     Query(q): Query<ListQuery>,
 ) -> AppResult<Json<Vec<ReportSummaryView>>> {
+    let before = q
+        .before_ms
+        .map(|ms| parse_timestamp_ms("before_ms", ms))
+        .transpose()?;
     // Nullable binds rather than assembled SQL: one query string, nothing interpolated.
+    // Truncating `created_at` to milliseconds matches `FLOOR(EXTRACT(EPOCH ...) * 1000)` so a row
+    // is never repeated on the next page, and an optional `before_id` breaks same-ms ties.
     let sql = format!(
         "SELECT {SUMMARY_COLUMNS}
            FROM bug_reports r
            LEFT JOIN users u ON u.id = r.user_id
           WHERE ($1::BOOLEAN IS NULL OR (r.resolved_at IS NOT NULL) = $1)
-            AND ($2::BIGINT IS NULL OR r.created_at < to_timestamp($2 / 1000.0))
-          ORDER BY r.created_at DESC
-          LIMIT $3"
+            AND ($2::TIMESTAMPTZ IS NULL
+                 OR date_trunc('milliseconds', r.created_at) < $2
+                 OR ($3::UUID IS NOT NULL
+                     AND date_trunc('milliseconds', r.created_at) = $2
+                     AND r.id < $3))
+          ORDER BY date_trunc('milliseconds', r.created_at) DESC, r.id DESC
+          LIMIT $4"
     );
     let rows = sqlx::query_as::<_, ReportSummaryView>(sqlx::AssertSqlSafe(sql))
         .bind(q.resolved)
-        .bind(q.before_ms)
+        .bind(before)
+        .bind(q.before_id)
         .bind(q.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, 100))
         .fetch_all(&state.pool)
         .await?;

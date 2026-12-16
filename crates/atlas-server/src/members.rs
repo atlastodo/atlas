@@ -66,22 +66,69 @@ impl MemberState {
     }
 }
 
-pub async fn membership(
-    pool: &PgPool,
+pub async fn membership<'e, E>(
+    executor: E,
     project_id: Uuid,
     user_id: Uuid,
-) -> AppResult<Option<(Role, MemberState)>> {
+) -> AppResult<Option<(Role, MemberState)>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT role, state FROM project_members WHERE project_id = $1 AND user_id = $2",
     )
     .bind(project_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     match row {
         Some((role, state)) => Ok(Some((Role::parse(&role)?, MemberState::parse(&state)?))),
         None => Ok(None),
     }
+}
+
+/// Read `user_id`'s membership row under a `FOR SHARE` lock until `conn`'s transaction ends, so
+/// concurrent role changes or removals serialize with the check.
+pub(crate) async fn lock_member(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> AppResult<Option<(Role, MemberState)>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT role, state FROM project_members
+          WHERE project_id = $1 AND user_id = $2
+          FOR SHARE",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_optional(conn)
+    .await?;
+    match row {
+        Some((role, state)) => Ok(Some((Role::parse(&role)?, MemberState::parse(&state)?))),
+        None => Ok(None),
+    }
+}
+
+/// Lock the membership rows of `users` in `project_id` in deterministic `user_id` order (`FOR
+/// SHARE`), avoiding AB-BA deadlocks when two rows in the same project must be locked together.
+pub(crate) async fn lock_members(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    users: &[Uuid],
+) -> AppResult<Vec<(Uuid, Role, MemberState)>> {
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT user_id, role, state FROM project_members
+          WHERE project_id = $1 AND user_id = ANY($2)
+          ORDER BY user_id
+          FOR SHARE",
+    )
+    .bind(project_id)
+    .bind(users)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|(id, role, state)| Ok((id, Role::parse(&role)?, MemberState::parse(&state)?)))
+        .collect()
 }
 
 /// Require that `user_id` is an active member with at least `min` role; else 403.
@@ -101,10 +148,13 @@ pub async fn require_role(
 }
 
 /// True if the project has at least one membership row (it has been shared).
-pub async fn is_shared(pool: &PgPool, project_id: Uuid) -> AppResult<bool> {
+pub async fn is_shared<'e, E>(executor: E, project_id: Uuid) -> AppResult<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM project_members WHERE project_id = $1")
         .bind(project_id)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
     Ok(n > 0)
 }
@@ -146,11 +196,18 @@ async fn lock_owners(conn: &mut PgConnection, project_id: Uuid) -> AppResult<Vec
 /// who learned a victim's project UUID could plant a matching op and bootstrap as owner. The
 /// record is written once, by the first write (`sync::apply`), and survives the op log's purges
 /// and the legacy drop.
-pub async fn is_project_creator(pool: &PgPool, project_id: Uuid, user_id: Uuid) -> AppResult<bool> {
+pub async fn is_project_creator<'e, E>(
+    executor: E,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> AppResult<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let creator: Option<Uuid> =
         sqlx::query_scalar("SELECT user_id FROM project_creators WHERE project_id = $1")
             .bind(project_id)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?;
     Ok(creator == Some(user_id))
 }
@@ -547,16 +604,50 @@ async fn invite_member(
     }
 
     let mut tx = state.pool.begin().await?;
+    let mut bootstrapped = false;
     if bootstrap {
-        sqlx::query(
-            "INSERT INTO project_members (project_id, user_id, role, state)
-             VALUES ($1, $2, 'owner', 'active')
-             ON CONFLICT (project_id, user_id) DO NOTHING",
+        let creator: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM project_creators WHERE project_id = $1 FOR UPDATE",
         )
         .bind(project_id)
-        .bind(user.user_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        if creator != Some(user.user_id) {
+            return Err(AppError::NotFound);
+        }
+        if is_shared(&mut *tx, project_id).await? {
+            let owners = lock_owners(&mut tx, project_id).await?;
+            if !owners.contains(&user.user_id) {
+                return match membership(&mut *tx, project_id, user.user_id).await? {
+                    Some(_) => Err(AppError::Forbidden(
+                        "only the owner can manage members".into(),
+                    )),
+                    None => Err(AppError::NotFound),
+                };
+            }
+        } else {
+            let inserted = sqlx::query(
+                "INSERT INTO project_members (project_id, user_id, role, state)
+                 VALUES ($1, $2, 'owner', 'active')
+                 ON CONFLICT (project_id, user_id) DO NOTHING",
+            )
+            .bind(project_id)
+            .bind(user.user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            bootstrapped = inserted > 0;
+        }
+    } else {
+        let owners = lock_owners(&mut tx, project_id).await?;
+        if !owners.contains(&user.user_id) {
+            return match membership(&mut *tx, project_id, user.user_id).await? {
+                Some(_) => Err(AppError::Forbidden(
+                    "only the owner can manage members".into(),
+                )),
+                None => Err(AppError::NotFound),
+            };
+        }
     }
     // `clock_timestamp()`, not `now()`: on a first share the owner row must stay the older one,
     // as the earliest owner's key is canonical.
@@ -583,7 +674,7 @@ async fn invite_member(
     tx.commit().await?;
 
     let view = member_view(&state.pool, project_id, invitee).await?;
-    let changed: &[Uuid] = if bootstrap {
+    let changed: &[Uuid] = if bootstrapped {
         &[user.user_id, invitee]
     } else {
         &[invitee]
@@ -751,22 +842,41 @@ async fn update_role(
     require_role(&state.pool, project_id, user.user_id, Role::Owner).await?;
     let role = Role::parse(req.role.trim())?;
     let mut tx = state.pool.begin().await?;
-    if role != Role::Owner && lock_owners(&mut tx, project_id).await? == [target] {
+    let owners = lock_owners(&mut tx, project_id).await?;
+    if !owners.contains(&user.user_id) {
+        return Err(AppError::Forbidden(
+            "requires owner role on this project".into(),
+        ));
+    }
+    if role != Role::Owner && owners == [target] {
         return Err(AppError::BadRequest("cannot demote the last owner".into()));
     }
-    let n = sqlx::query(
-        "UPDATE project_members SET role = $3, updated_at = now()
+    let target_state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM project_members
+          WHERE project_id = $1 AND user_id = $2
+          FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target_state) = target_state else {
+        return Err(AppError::NotFound);
+    };
+    if role == Role::Owner && MemberState::parse(&target_state)? != MemberState::Active {
+        return Err(AppError::BadRequest(
+            "cannot promote a pending invitee to owner".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE project_members SET role = $3, demoted_by_claim = FALSE, updated_at = now()
          WHERE project_id = $1 AND user_id = $2",
     )
     .bind(project_id)
     .bind(target)
     .bind(role.as_str())
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(AppError::NotFound);
-    }
+    .await?;
     tx.commit().await?;
     broadcast_members(&state, project_id, &[target], None).await?;
     Ok(Json(member_view(&state.pool, project_id, target).await?))
@@ -783,7 +893,13 @@ async fn remove_member(
     }
     // Removing the sole owner would orphan the project.
     let mut tx = state.pool.begin().await?;
-    if lock_owners(&mut tx, project_id).await? == [target] {
+    let owners = lock_owners(&mut tx, project_id).await?;
+    if target != user.user_id && !owners.contains(&user.user_id) {
+        return Err(AppError::Forbidden(
+            "requires owner role on this project".into(),
+        ));
+    }
+    if owners == [target] {
         return Err(AppError::BadRequest(
             "cannot remove the last owner; delete the project instead".into(),
         ));
@@ -867,50 +983,75 @@ pub(crate) async fn announce_key_change(state: &AppState, project_id: Uuid) -> A
     Ok(())
 }
 
-/// `POST /projects/:id/claim-ownership`: an active member claims a project whose owners are all
-/// scheduled for deletion.
+/// `POST /projects/:id/claim-ownership`: an active editor claims a project whose owners are all
+/// scheduled for deletion. The owners become editors, marked so that cancelling their deletion
+/// makes them owners again (`demoted_by_claim`).
+///
+/// Locks the owners' accounts first, then the memberships, as cancelling a deletion does (the
+/// account, then its memberships), so the two serialize instead of deadlocking.
 async fn claim_ownership(
     State(state): State<AppState>,
     user: AuthUser,
     Path(project_id): Path<Uuid>,
 ) -> AppResult<Json<MemberView>> {
     user.require_app(crate::auth::root_key::TODO_APP)?;
-    let (caller_role, caller_state) = membership(&state.pool, project_id, user.user_id)
-        .await?
-        .ok_or_else(|| AppError::Forbidden("not a member of this project".into()))?;
+    let mut tx = state.pool.begin().await?;
+    let owners: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT u.id, (u.deletion_scheduled_at IS NOT NULL) FROM users u
+          WHERE u.id IN (SELECT user_id FROM project_members
+                          WHERE project_id = $1 AND role = 'owner' AND state = 'active')
+          ORDER BY u.id
+          FOR UPDATE",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await?;
 
+    let caller: Option<(String, String)> = sqlx::query_as(
+        "SELECT role, state FROM project_members WHERE project_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (caller_role, caller_state) = match caller {
+        Some((role, state)) => (Role::parse(&role)?, MemberState::parse(&state)?),
+        None => return Err(AppError::Forbidden("not a member of this project".into())),
+    };
     if caller_state != MemberState::Active {
         return Err(AppError::Forbidden(
             "only active members can claim ownership".into(),
         ));
     }
-
     if caller_role == Role::Owner {
+        tx.commit().await?;
         return Ok(Json(
             member_view(&state.pool, project_id, user.user_id).await?,
         ));
     }
+    if caller_role < Role::Editor {
+        return Err(AppError::Forbidden(
+            "only an editor can claim ownership".into(),
+        ));
+    }
 
-    let active_owners: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT pm.user_id, (u.deletion_scheduled_at IS NOT NULL) AS deletion_scheduled
-         FROM project_members pm JOIN users u ON u.id = pm.user_id
-         WHERE pm.project_id = $1 AND pm.role = 'owner' AND pm.state = 'active'",
-    )
-    .bind(project_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let any_unscheduled_owner = active_owners.iter().any(|(_, scheduled)| !scheduled);
-    if any_unscheduled_owner {
+    // The owners again, under the membership lock: one made owner since the first read is not
+    // among the accounts locked above.
+    let locked = lock_owners(&mut tx, project_id).await?;
+    if locked != owners.iter().map(|(id, _)| *id).collect::<Vec<_>>() {
+        return Err(AppError::Conflict(
+            "the project's owners changed; try again".into(),
+        ));
+    }
+    if owners.iter().any(|(_, scheduled)| !scheduled) {
         return Err(AppError::BadRequest(
             "cannot claim ownership while an active owner is not scheduled for deletion".into(),
         ));
     }
 
-    let mut tx = state.pool.begin().await?;
     let mut changed: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE project_members SET role = 'editor', updated_at = now()
-         WHERE project_id = $1 AND role = 'owner'
+        "UPDATE project_members SET role = 'editor', demoted_by_claim = TRUE, updated_at = now()
+         WHERE project_id = $1 AND role = 'owner' AND state = 'active'
          RETURNING user_id",
     )
     .bind(project_id)
@@ -919,7 +1060,7 @@ async fn claim_ownership(
     changed.push(user.user_id);
 
     sqlx::query(
-        "UPDATE project_members SET role = 'owner', updated_at = now()
+        "UPDATE project_members SET role = 'owner', demoted_by_claim = FALSE, updated_at = now()
          WHERE project_id = $1 AND user_id = $2",
     )
     .bind(project_id)

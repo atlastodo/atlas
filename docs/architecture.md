@@ -1,8 +1,8 @@
 # Architecture
 
-Atlas Todo is local-first. Each client keeps a full copy of its user's data and edits it
-offline. The server stores and relays encrypted edits between devices and between the members
-of a shared project. It never needs to read the content.
+Atlas is a local-first sync backend. Each client of an app built on it keeps a full copy of its
+user's data and edits it offline. The server stores and relays encrypted edits between devices and
+between the members of a shared project. It never needs to read the content.
 
 This page is the reference for how things work. [SECURITY.md](../SECURITY.md) says what is and
 is not protected, [self-hosting.md](./self-hosting.md) covers running a server,
@@ -11,41 +11,35 @@ records why the main choices were made.
 
 ## Components
 
-The apps (`apps/mobile`, `apps/electron`) live in their own repository,
-[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo), on the core packages of this one;
-every `apps/` path on this page is in that repository. Core pins nothing of the apps: the todo
-app pins a core release, and its image (`ghcr.io/atlastodo/atlas-todo`) is this server image plus
-its web build.
+Core is a generic encrypted sync backend. The apps live in their own repositories (Atlas Todo in
+[atlastodo/atlas-todo](https://github.com/atlastodo/atlas-todo)) on the client core of this one,
+and what an app is (its kinds, scopes, plaintext fields and access classes) is its app
+definition, not code here. How an app stores data and keys on a device, and what its screens do,
+are the app's and documented there. Core pins nothing of the apps: an app pins a core release,
+and Atlas Todo's image (`ghcr.io/atlastodo/atlas-todo`) is this server image plus its web build.
 
-| Path                   | Language              | Role                                                                                                                                                                         |
-| ---------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/atlas-core`    | Rust                  | The hybrid logical clock, the op log types and the bundled app manifest registry. No I/O.                                                                                    |
-| `manifests/`           | JSON                  | One manifest per app of the suite (`todo.json`): its entity kinds, their wire kinds and their public and plaintext fields. Compiled into the server, bundled by the clients. |
-| `crates/atlas-server`  | Rust (Axum, sqlx)     | HTTP and WebSocket API over PostgreSQL: accounts, sync, sharing, key distribution, attachments, admin. Also serves the web app.                                              |
-| `migrations/`          | SQL                   | The schema. Applied by the server at startup.                                                                                                                                |
-| `packages/client-core` | TypeScript            | Local store, persistence, sync client, realtime, end-to-end encryption, API client, app definitions and the scope engine.                                                    |
-| `apps/mobile`          | React Native + Expo   | The only UI. Runs natively on Android and iOS and in the browser through react-native-web.                                                                                   |
-| `apps/electron`        | TypeScript (Electron) | Desktop shell that loads the web export from an `app://` origin.                                                                                                             |
-| `crates/atlas-client`  | Rust                  | The same engine for integrations: API-token sessions, end-to-end encryption, sync, app definitions. At parity by `test-vectors/`; the apps' CLIs build on it.                |
-| `test-vectors/`        | JSON                  | Shared fixtures (crypto, conflicts, field policy, scope rules, API tokens), read by both the Rust and the TypeScript tests.                                                  |
+| Path                  | Language          | Role                                                                                                                                                                         |
+| --------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/atlas-core`   | Rust              | The hybrid logical clock, the op log types and the bundled app manifest registry. No I/O.                                                                                    |
+| `manifests/`          | JSON              | One manifest per app of the suite (`todo.json`): its entity kinds, their wire kinds and their public and plaintext fields. Compiled into the server, bundled by the clients. |
+| `crates/atlas-server` | Rust (Axum, sqlx) | HTTP and WebSocket API over PostgreSQL: accounts, sync, sharing, key distribution, attachments, admin. Also serves the web app.                                              |
+| `migrations/`         | SQL               | The schema. Applied by the server at startup.                                                                                                                                |
+| `crates/atlas-client` | Rust              | The client core: end-to-end encryption, the wire codec, conflict resolution, app definitions and the scope engine, API-token sessions and sync. The apps' CLIs build on it.  |
+| `crates/atlas-bridge` | Rust              | The client core as one JSON `call(method, args)`, exported as a C ABI and through wasm-bindgen: what the apps load, shipped as release archives per platform.               |
+| `dart/`               | Dart              | `atlas_core` (the bridge through dart:ffi or, on the web, its WebAssembly build), `atlas_client` (API client, accounts, passkeys, sharing, the sync engine), `atlas_sdk`.    |
+| `test-vectors/`       | JSON              | Shared fixtures (crypto, conflicts, field policy, scope rules, API tokens), read by both the Rust and the Dart tests.                                                       |
 
 ## How the clients share code
 
-There is one UI codebase. `apps/mobile` uses Expo Router. Where a platform needs its own
-implementation, a `.web.ts` file sits next to the native one and Metro picks the right file at
-build time. Session storage and notifications work this way.
+There is one UI codebase, the todo app's Flutter app. It runs on Android, the web (served by the
+server at `/`, calling the API at `/api` on the same origin) and Linux desktop. Its sync and
+encryption go through `dart/atlas_client`, which runs every cryptographic and protocol rule in the
+Rust core (`crates/atlas-bridge` over `crates/atlas-client`): through dart:ffi on Android and
+desktop, and through the WebAssembly build in the browser. The app's own domain logic and local
+store live in its repository.
 
-- Android and iOS run the React Native build. The local store persists to SQLite
-  (`expo-sqlite`).
-- Web is the same code exported with react-native-web. The server serves the export at `/` and
-  the app calls the API at `/api` on the same origin. The local store persists to IndexedDB.
-- Desktop is Electron around the web export. It adds a tray icon, deep links
-  (`atlastodo://`), single-instance handling and a hardened protocol handler. See
-  [apps/electron/README.md](https://github.com/atlastodo/atlas-todo/blob/main/apps/electron/README.md)
-  in the app repository.
-
-All of them use `packages/client-core` for data, sync and encryption, and the app's own
-`@atlastodo/todo-core` (in its repository) for domain logic. Neither depends on React.
+Up to 0.1.x the clients were a React Native + Expo app with an Electron shell on the TypeScript
+client core (`@atlastodo/client-core`), which Atlas Journal and Atlas Vault still use at 0.1.x.
 
 ## Data model
 
@@ -73,7 +67,7 @@ scope whose key encrypted the op, and an opaque per-entity tag for the field:
 ```
 
 The real kind and field travel inside the value (see [Field values](#field-values)). Codecs:
-`packages/client-core/src/wire.ts` and `crates/atlas-client/src/wire.rs`; the server's types are
+`crates/atlas-client/src/wire.rs` and `dart/atlas_client/lib/wire.dart`; the server's types are
 `WireKind` and `WireOperation` in `atlas-core`.
 
 ## Apps and manifests
@@ -84,8 +78,8 @@ later) on one generic server and one account. Each app has a first-party manifes
 wire kind it travels as, the `public_fields` that keep their names on the wire, the
 `plaintext_fields` whose values stay readable, and the `legacy_plaintext_fields` that rows written
 before protocol 7 carry. The manifests are part of the release: `atlas-core` compiles
-them in (`manifest.rs`, the `Registry`), and `packages/client-core` bundles the same files
-(`fieldPolicy.ts`), so server and clients read one table. Operators never load a manifest from
+them in (`manifest.rs`, the `Registry`), and `dart/atlas_client` bundles the same files
+(`policy.dart`), so server and clients read one table. Operators never load a manifest from
 disk. Bump a manifest's `version` whenever its kinds or their fields change.
 
 Todo's kinds keep their original bare names (`task`, `project`, …); every later app must
@@ -114,7 +108,7 @@ live in the apps' repositories, as todo's do: atlastodo/atlas-journal (`atlas-jo
 Both are personal, so they register no app definition beyond their manifests.
 
 A manifest may also carry an `api_tokens` policy (`expiry_required`, `max_lifetime_days`,
-`write_by_default`, `exclusive`; `TokenPolicy` in `atlas-core`, `tokenPolicyFor` in client-core) that the
+`write_by_default`, `exclusive`; `TokenPolicy` in `atlas-core`, `token_policy_for` in atlas-client) that the
 server enforces for every API token that includes the app, taking the strictest when a token is
 for several. The vault's requires an expiry at most 365 days out and makes tokens read-only
 unless writes are opted in, and is `exclusive`: a vault token is for the vault alone (400
@@ -163,7 +157,7 @@ project-key machinery) is later work.
 
 #### Enabling an app
 
-`enableApp` in `packages/client-core/src/rootKey.ts` generates the app's 32-byte key and X25519
+enabling an app on the client (`crates/atlas-client/src/crypto/root_key.rs`) generates the app's 32-byte key and X25519
 identity, wraps them under the root ([Account root key](#account-root-key)), stores them with
 `PUT /auth/app-keys/:app` and then enables the app with `PUT /auth/apps/:app`. The key is set once:
 a device that loses a race gets 409 `key_already_stored`, loads the stored row from
@@ -179,16 +173,20 @@ answers 404 and 403), so no key row lands under the root for an app nothing can 
 
 The engine knows no app's rules. A manifest is the server's half of an app: its wire kinds and
 the fields the server acts on. The client's half is an **app definition**, which the app
-registers at start-up (`registerApp` in `packages/client-core/src/fieldPolicy.ts`,
+registers at start-up (`registerApp` in `dart/atlas_client/lib/policy.dart`,
 `atlas_client::apps::register_app` in Rust) and which lives in the app's repository (todo's is
-`@atlastodo/todo-core` and `atlas-todo-rules` in atlastodo/atlas-todo):
+`app-definition.json` in atlastodo/atlas-todo, which its app and its CLI both read):
 
 ```json
 {
   "app": "todo",
   "kinds": {
     "task": { "scope": [{ "field": "project_id" }] },
-    "comment": { "scope": [{ "field": "task_id", "kind": "task" }] },
+    "comment": {
+      "scope": [{ "field": "task_id", "kind": "task" }],
+      "actor_field": "author_id",
+      "access": "contribute"
+    },
     "activity": {
       "scope": [{ "field": "task_id", "kind": "task" }, { "field": "project_id" }],
       "actor_field": "actor_id"
@@ -210,6 +208,12 @@ registers at start-up (`registerApp` in `packages/client-core/src/fieldPolicy.ts
   re-encrypts (`rescopeEntity`, `rescopeProject`).
 - **`actor_field`** names the account that wrote an entry: an op setting it to anyone but the
   account that pushed it is dropped as forged, and only that account re-writes it.
+- **`access`** is the kind's access class ([decision 0008](./decisions/0008-access-classes.md)):
+  `edit` (the default) for the project's content, which in a shared project only editors and
+  owners write, or `contribute` for members' own entries, which any member writes and a commenter
+  only their own. The engine marks every op with it, the server enforces it by role, and a client
+  drops an op marked `contribute` whose real kind is `edit`. Core knows the two classes, never
+  which kinds use them.
 
 `registerApp` refuses a definition the server would not accept: an app without a bundled
 manifest, another app's kind, an un-namespaced kind of a later app, a wire kind other than the
@@ -220,14 +224,14 @@ roles, project keys), blob storage for attachments and accounts stay the engine'
 
 ### Discovery
 
-`GET /discovery` is public and reads no database (here with `ATLAS_APPS=todo,journal,vault`):
+`GET /discovery` is public and reads no database (here with `ATLAS_APPS=todo,journal,vault` and passkeys enabled):
 
 ```json
 {
   "service": "atlas-server",
-  "version": "0.1.11",
-  "protocol_version": 6,
-  "min_protocol_version": 6,
+  "version": "0.2.0",
+  "protocol_version": 7,
+  "min_protocol_version": 7,
   "capabilities": [
     "api_tokens",
     "app_manifests",
@@ -235,12 +239,14 @@ roles, project keys), blob storage for attachments and accounts stay the engine'
     "root_key",
     "app_scoped_sync",
     "app_scoped_api_tokens",
-    "api_token_policies"
+    "api_token_policies",
+    "access_classes",
+    "passkeys"
   ],
   "apps": [
-    { "id": "todo", "name": "Atlas Todo", "version": 1 },
-    { "id": "journal", "name": "Atlas Journal", "version": 1 },
-    { "id": "vault", "name": "Atlas Vault", "version": 1 }
+    { "id": "todo", "name": "Atlas Todo", "version": 2 },
+    { "id": "journal", "name": "Atlas Journal", "version": 2 },
+    { "id": "vault", "name": "Atlas Vault", "version": 3 }
   ]
 }
 ```
@@ -251,11 +257,11 @@ proxy, and a well-known path at the origin root could belong to something else t
 `protocol_version` is the newest sync protocol the server speaks (`SYNC_PROTOCOL`),
 `min_protocol_version` the oldest client it accepts. Capabilities are only ever added.
 
-`ApiClient.getDiscovery()` in client-core reads it. A server that predates the endpoint answers
+The client's discovery call (`crates/atlas-client/src/discovery.rs`, `api.dart`) reads it. A server that predates the endpoint answers
 404, or the web app's HTML in its place, and counts as legacy: protocol 1, no capabilities, todo.
-`assertServerCompatible` checks a minimum protocol, capabilities and apps and throws
-`ServerIncompatibleError`; the app runs it before signing in or up (`auth/serverCompat.ts`) and
-says the server must be updated, or does not offer the app.
+The client checks a minimum protocol, capabilities and apps against it before signing in or up
+(`ServerIncompatibility` in `api.dart`), so an app can say the server must be updated, or that it
+does not offer the app.
 
 ## Hybrid logical clock and last-writer-wins
 
@@ -280,7 +286,7 @@ A delete is a tombstone with its own timestamp. Field writes older than the tomb
 hidden. A field written after the tombstone is visible again, so an edit made after a delete
 brings the entity back.
 
-The rule runs on every client (`packages/client-core`) and on the server, which folds each pushed
+The rule runs on every client (`crates/atlas-client`) and on the server, which folds each pushed
 op into the snapshot state with the same comparison. `test-vectors/conflict_vectors.json` holds
 the cases both resolve; the server test pushes them one at a time and in reverse as one batch.
 
@@ -305,50 +311,16 @@ What this means in practice:
 
 ### On the device
 
-`LocalStore` (`packages/client-core/src/store.ts`) is the client's source of truth. A local edit:
-
-1. gets an HLC stamp,
-2. updates the in-memory read model at once, so the UI never waits for the network,
-3. is written to the persistent op log (SQLite or IndexedDB) and queued in the outbox.
-
-On start-up the store replays its persisted log to rebuild the read model. Once most of the log
-is superseded, it rewrites the log in one transaction to what the state needs: the winning
-write of each field, the tombstones, and every change not yet synced.
-
-### Local-only mode
-
-The app also runs without an account. With no session it mounts the same `LocalStore` over a
-database of its own (`atlas-local`, next to the per-account `atlas-<userId>` ones), with a
-device id kept in AsyncStorage as the HLC node, and no `SyncClient`, keys or attachment queue
-(`apps/mobile/src/auth/localMode.tsx`). Nothing reaches a server. Since nothing is ever pushed,
-`LocalStore.compactLocal` drops superseded ops from the outbox too, which `compact` must not do
-for an account.
-
-Ops are encrypted only when pushed, so moving local data into an account is a copy: the outbox
-is copied, still unsynced, into the account's database before its store mounts, and the first
-sync encrypts and pushes it like any offline edit (`apps/mobile/src/auth/LocalUpgradeGate.tsx`).
-A new account takes everything. An existing one is asked whether to merge or discard, and never
-takes this device's preferences. Onboarding asks right after its welcome step whether to create
-an account, sign in, or stay on the device.
-
-Syncing a local-only store through a file in a cloud folder is sketched in
-[local-file-sync.md](local-file-sync.md).
-
-### Push, pull and live updates
-
-`SyncClient` runs a cycle: push the outbox, then pull what is new.
-
-- `POST /sync/push` sends a batch of operations. The server validates them and appends them to
-  its log. When it confirms, the client marks them synced.
-- `GET /sync/pull?since=<cursor>` returns the operations after the client's cursor, which is a
-  server sequence number.
-- `GET /sync/ws` is a WebSocket that streams the same pull-shaped messages as other devices
-  push. It only makes delivery faster. The pull stays the source of record.
-- `GET /sync/snapshot` gives a new device the current merged state instead of the whole history.
+The app keeps its data where and how it likes; the client core's sync engine
+(`dart/atlas_client/lib/engine.dart`) works from the app's store and its own sync state (the last
+synced baseline and the queue of ops not yet acknowledged). A local edit gets an HLC stamp, and the
+engine pushes it at the next round; ops are encrypted only when pushed. Whether an app works with
+no account, and how it keeps its data on the device, are the app's (Atlas Todo's are in its
+`spec/sync.md`).
 
 #### The WebSocket
 
-Browsers and React Native cannot set headers on a WebSocket, so the socket authenticates with a
+Browsers cannot set headers on a WebSocket, so the socket authenticates with a
 query parameter that proxies may log. That parameter is never the access token. Before each
 connect the client asks `POST /sync/ws-ticket` for a single-use ticket: 256 random bits, valid
 for 30 seconds, bound to the user and device that asked. The handshake consumes it. A bad, used
@@ -366,7 +338,7 @@ instead of silently dropping messages.
 Every sync request carries the client's protocol version (`x-atlas-sync-protocol`, or a
 `protocol` query parameter on the WebSocket). The server answers `426 Upgrade Required` below its
 minimum, and the app asks the user to update. The minimum is 7, the current version
-(`MIN_SYNC_PROTOCOL` in `sync/mod.rs`, `SYNC_PROTOCOL` in `realtime.ts`). The minimums exist because
+(`MIN_SYNC_PROTOCOL` in `sync/mod.rs`, `SYNC_PROTOCOL` in `crates/atlas-client`). The minimums exist because
 older builds do harm that the server cannot detect:
 
 - 3: load every project key and encrypt with the project's canonical key. Older builds minted
@@ -421,8 +393,7 @@ only read the caller's own partition, and every op they serve names its `pushed_
 Rows written before protocol 7 keep their real kinds, field names and plaintext links. The server
 refuses new writes to those kinds but keeps reading them: revocation, the accept backfill, blob
 liveness and retention follow their plaintext links as before, until the client that holds them
-re-encodes them and drops them (`GET /sync/legacy/keys`, `POST /sync/legacy/drop`;
-`client-core/src/legacy.ts`). Project creators, which authorize a project's first share, are
+re-encodes them and drops them (`GET /sync/legacy/keys`, `POST /sync/legacy/drop`). Project creators, which authorize a project's first share, are
 recorded in `project_creators` on the first write, so no op has to be kept for them.
 
 #### One lock for sync writes
@@ -449,9 +420,7 @@ A lock per caller would not be enough, because a partition also receives rows fa
 other users' transactions, so two pushers who share a project can interleave inside one target
 partition. Locking every partition a transaction might write, in sorted order, would work but
 needs the full write set up front. Pushes are short, so one global lock is the simplest choice
-that is provably correct, and a single key taken first cannot deadlock. Pushes from all users
-queue on it, each holding a pooled connection while it waits, so `DB_MAX_CONNECTIONS` bounds how
-many can wait at once.
+that is provably correct, and a single key taken first cannot deadlock.
 
 Server-authored ops (membership rows, revocation tombstones) are stamped by one server clock.
 Receiving a push moves that clock past the push's newest stamp, so these ops order after what
@@ -492,7 +461,9 @@ answer is `410`.
 ### Sharing
 
 Membership lives in `project_member` rows, which only the server writes into each member's
-partition. Roles are owner, editor and commenter. An owner invites an existing account by
+partition. Roles are owner, editor and commenter: in a shared project an op of the `edit` class
+takes an editor, one of the `contribute` class any member, and a commenter only on what they
+first pushed (App definitions, `access`). An owner invites an existing account by
 email, and the invitee accepts or declines. Membership is changed through REST, not through the
 op log, and a successful change triggers a sync so the updated `project_member` entities
 arrive.
@@ -501,6 +472,14 @@ When someone accepts, the server copies the project's existing history into thei
 (the backfill). It reads the project from one database snapshot without the sync write lock,
 then takes the lock only to correct for keys written since and to write the copy. A large
 project therefore does not hold up every other push.
+
+A project must not end with an owner who deletes their account. Once every active owner has
+scheduled their deletion, an active editor can claim it (`POST /projects/:id/claim-ownership`);
+a commenter cannot. The claim checks and changes the roles under a lock on those owners' accounts
+and memberships, so it cannot interleave with an owner cancelling their deletion: the owners
+become editors and the claimant an owner. An owner who cancels their deletion within the grace
+period gets the owner role back in every project claimed from them, and the claimant stays an
+owner too. Once anyone sets that member's role by hand, the claim no longer has a say in it.
 
 A member who was removed and then accepts a new invite still holds the tombstones the removal
 wrote, which are newer than the owner's fields. A device cannot drop a tombstone, only outrank
@@ -522,7 +501,15 @@ Every authenticated request also checks that the token's device still has a live
 family, so signing a device out (or ending its session from another one) takes effect on its
 next request, not when its access token expires.
 
-The client takes care not to trip this itself (`packages/client-core/src/api.ts`):
+A sign-in (password, passkey, account creation or recovery) mints a new device id; the server
+never takes one from the request. With it the client sends a device name, shown in the account's
+device list, and an **install key**: a random value the app keeps for as long as it is installed,
+across sign-outs (a browser keeps one per origin). The server stores only its hash. A sign-in
+carrying the install key of live sessions of the same account signs those sessions out first, so
+signing out and in again, or signing in twice, leaves one entry per install.
+`dart/atlas_client`'s `signUp`, `signIn`, `signInWithPasskey` and `recoverAccount` take both.
+
+The client takes care not to trip this itself (`crates/atlas-client/src/api.rs`, `dart/atlas_client/lib/api.dart`):
 
 - Concurrent 401s share one rotation. A cold start fires a sync, `me()` and `listInvites()`
   together with an expired token. If each refreshed on its own, the loser would present the token
@@ -541,7 +528,7 @@ The client takes care not to trip this itself (`packages/client-core/src/api.ts`
 ### API tokens
 
 Integrations sign in with a personal API token instead of a password
-(`crates/atlas-server/src/auth/api_tokens.rs`, `packages/client-core/src/crypto/apiToken.ts`;
+(`crates/atlas-server/src/auth/api_tokens.rs`, `crates/atlas-client/src/crypto/api_token.rs`;
 usage in [integrations.md](./integrations.md)).
 
 - **Creating a token.** The app generates it: a 16-byte id and a 32-byte secret. HKDF over the
@@ -588,14 +575,14 @@ usage in [integrations.md](./integrations.md)).
   `revoked_at` and nulls the wraps (`app_keys` too), so a token string that leaks afterwards opens nothing. A
   password change leaves tokens alone, since the DEK does not change.
 
-### Where a web session is stored
+### Where a session is stored
 
-Native apps keep the session in the OS keychain (`expo-secure-store`). The browser build, which
-the desktop app also runs, stores it in `localStorage`: `session.web.ts` replaces `session.ts`,
-and the two have the same signatures so the auth context is identical everywhere.
+The client core returns the session (the tokens, and the unlocked keys under
+[Key storage on the client](#key-storage-on-the-client)) to the app, which keeps it where its
+platform allows; each app's SECURITY.md says where (Atlas Todo: its `SECURITY.md`, SY-A-17).
 
-A token in `localStorage` is readable by any script on the origin, so an XSS bug could take the
-refresh token. The usual fix, an httpOnly refresh cookie, is not used. It needs credentialed
+In a browser, whatever the app keeps is reachable by script on the origin while the page is open,
+so an XSS bug could use the refresh token. The usual fix, an httpOnly refresh cookie, is not used. It needs credentialed
 CORS, which does not fit a bring-your-own-server URL and any-origin servers. And when the web app
 and the API are on different subdomains, the cookie would be third-party and subject to browser
 blocking. The remaining risk is limited by refresh-token reuse detection, a Content-Security-Policy
@@ -606,7 +593,7 @@ The unlocked E2EE keys are covered under [Key storage on the client](#key-storag
 
 ## End-to-end encryption
 
-All cryptography runs on the client (`packages/client-core/src/crypto`). The server stores only
+All cryptography runs on the client (`crates/atlas-client/src/crypto`). The server stores only
 ciphertext and wrapped keys.
 
 ### Key hierarchy
@@ -619,7 +606,7 @@ recovery phrase ── recovery key ─── wraps (recovery slot) ──┐
                                                          ▼
                                     account root key (random 256-bit)
                                                          │ wraps, one per app (account_app_keys)
-                               ┌─────────────────────────┴──────────── … notes, vault (later)
+                               ┌─────────────────────────┴──────────── journal, vault, …
                                todo app key = the DEK (personal data key)
                                │ encrypts                    │ wraps
                                personal fields               X25519 private key (todo identity)
@@ -656,7 +643,7 @@ the recovery key (`users.recovery_encrypted_dek`, `users.recovery_encrypted_priv
 
 Atlas is becoming a suite of apps on one account. Each app gets its own key, and one account root
 key sits above them (`crates/atlas-server/src/auth/root_key.rs`,
-`packages/client-core/src/crypto/rootKey.ts` for the formats, `packages/client-core/src/rootKey.ts`
+`crates/atlas-client/src/crypto/root_key.rs` for the formats, `dart/atlas_client/lib/account.dart`
 for the flows; vectors in `test-vectors/root_key_vectors.json`).
 
 - **Slots.** An unlock slot is the root wrapped under that slot's 32-byte key with AES-256-GCM:
@@ -721,8 +708,8 @@ for the flows; vectors in `test-vectors/root_key_vectors.json`).
 ### Passkeys
 
 Passkeys sign in and unlock (`crates/atlas-server/src/auth/passkeys.rs` for the routes,
-`auth/webauthn.rs` for the relying party, `packages/client-core/src/crypto/passkey.ts` and
-`passkeys.ts` on the client; vectors in `test-vectors/passkey_vectors.json`). They are on when
+`auth/webauthn.rs` for the relying party, `crates/atlas-client/src/crypto/passkey.rs` and
+`passkeys.dart` on the client; vectors in `test-vectors/passkey_vectors.json`). They are on when
 the server has `WEBAUTHN_RP_ID`, which adds the `passkeys` capability to discovery.
 
 - **PRF is required.** Every ceremony asks for the WebAuthn PRF extension with one fixed input,
@@ -768,14 +755,19 @@ the server has `WEBAUTHN_RP_ID`, which adds the `passkeys` capability to discove
   recovery, a scheduled deletion and a dropped root delete them. Recovery of a passkey-only
   account sets a password; the user adds passkeys again afterwards. Cancelling a deletion takes
   the password, so a passkey-only account recovers first.
-- **Platforms.** The web app uses `navigator.credentials`; Android uses Credential Manager through
-  the app's `modules/atlas-passkeys`, which passes WebAuthn JSON through unchanged and needs the
-  domain's Digital Asset Links (`/.well-known/assetlinks.json`, served from
-  `ANDROID_APP_PACKAGE` / `ANDROID_APP_CERT_SHA256`). The desktop app runs from `app://atlas-todo`,
-  an origin no relying party ID can match, so it offers no passkeys; iOS has no support yet. Every
-  route here except sign-up and sign-in is `InteractiveAuthUser`.
+- **Platforms.** The web app uses `navigator.credentials`; Android uses Credential Manager
+  (passing WebAuthn JSON through unchanged) and needs the domain's Digital Asset Links
+  (`/.well-known/assetlinks.json`, served from `ANDROID_APP_PACKAGE` / `ANDROID_APP_CERT_SHA256`).
+  The Linux desktop app has no web origin a relying party ID can match, so it offers no passkeys;
+  iOS has no support yet. Every route here except sign-up and sign-in is `InteractiveAuthUser`.
 
 ### Login and the password KDF
+
+A signed-in client can check the account password without the server, for example before a
+plaintext export made offline. `passwordCheck` fetches the material once (the salt, the KDF and
+the password-wrapped root key slot) and the app keeps it; `checkPassword` derives the MEK from a
+password and opens that slot, as the online check does. The device already holds the opened
+keys, so keeping the slot gives someone with the device nothing new.
 
 The client asks for the account's salt and KDF (`GET /auth/salt`), derives the auth hash and
 the MEK, and sends only the auth hash. The server compares it with an Argon2id hash. The
@@ -784,16 +776,18 @@ password and the MEK never leave the device.
 Each account names its KDF version and parameters (`users.kdf_version`, `users.kdf_params`). The
 KDF turns the password and salt into a 32-byte master key, and HKDF expands that into the auth
 hash (`atlas-auth-v1`) and the MEK (`atlas-mek-v1`), the same for every version. The code is
-`packages/client-core/src/crypto/kdf.ts`, with shared vectors in
+`crates/atlas-client/src/crypto/kdf.rs`, with shared vectors in
 `test-vectors/password_kdf_vectors.json`.
 
 - Version 2 is the current one: Argon2id (RFC 9106, v1.3) over the NFC-normalized password, with
   64 MiB of memory, 3 passes and 1 lane.
-- Version 1 is PBKDF2-HMAC-SHA256 with 600 000 iterations over the password as typed. Accounts
-  from before version 2 keep it until the owner next signs in. The client then derives the
-  version 2 key, re-wraps the DEK and private key under the new MEK, and swaps the credential,
-  the wraps and the version in one request (`POST /auth/change-password` with `kdf_upgrade`),
-  authenticated by the version 1 auth hash. If that fails, the account stays on version 1.
+- Version 1 was PBKDF2-HMAC-SHA256 with 600 000 iterations over the password as typed, used by
+  accounts made before version 2. Since 0.2 the clients refuse it: a salt answer naming version
+  1, or no version, is never acted on, so a server (or anyone in the middle) cannot downgrade a
+  sign-in to the cheaper hash and brute-force the password from what it receives. An account
+  still on version 1 has to be moved with a 0.1 client first, which upgrades it at sign-in. The
+  vectors keep version 1, and the server still accepts the upgrade request
+  (`POST /auth/change-password` with `kdf_upgrade`) that 0.1 clients send.
 
 Signup, password changes and recovery always write version 2. The client refuses parameters
 below version 2's or beyond what a phone can run, and the server refuses to store them. For an
@@ -806,8 +800,9 @@ an attacker's parallel hardware some, so the app uses 1 lane. The cost is about 
 WebAssembly on a desktop, 0.2 s in Bouncy Castle on the JVM and 0.7 s in pure JS under Node. A
 mid-range Android phone takes 1 to 2 seconds, about as long as a sign-in should wait.
 
-The web and desktop apps run Argon2id in WebAssembly (hash-wasm), Android in a native module
-(Bouncy Castle, `apps/mobile/modules/atlas-argon2`), and anything else in pure JS.
+Argon2id runs in the Rust client core (the `argon2` crate): natively on Android and Linux, and
+in its WebAssembly build in the browser. The 0.1 TypeScript clients ran it in hash-wasm, Bouncy
+Castle or pure JS.
 
 ### Field values
 
@@ -819,7 +814,7 @@ fingerprint.
 
 The associated data binds the value to the envelope version, the wire kind, the entity id, the
 wire field (its tag, or a public field's name), the key scope (`personal` or `project:<id>`) and
-the key id. A value copied somewhere else does not open (`crypto/field.ts`). The tag is
+the key id. A value copied somewhere else does not open (`crypto/mod.rs`). The tag is
 `HMAC-SHA256` over the entity id, kind and field under a key HKDF derives from the encrypting key,
 so the same field of two entities, or of one entity under two keys, has unrelated tags. A move or a
 key rotation gives a field a new tag; the superseded row stays on the server, and clients resolve
@@ -834,7 +829,7 @@ field name in their associated data), which are still read.
 
 The key is the project's PEK if the entity belongs to a shared project, and the DEK otherwise. A
 value is only opened with a key of the scope its entity is in, and automatic repairs only
-re-encrypt within that scope (`scope.ts`).
+re-encrypt within that scope (`scope.rs`).
 
 Clients before sync protocol 4 wrote `{ "__enc": 1, "iv": …, "ct": … }` with nothing bound and no
 padding. It is still read and never written; see
@@ -879,7 +874,7 @@ A project shared before project keys existed gets its first key from its owner's
 
 An owner signs each delivery with its Ed25519 identity key. The signature covers a
 length-prefixed encoding of a domain string, the project id, the recipient's id, the key id and
-the sealed bytes (`crypto/identity.ts`, vectors in `test-vectors/identity_vectors.json`). The
+the sealed bytes (`crypto/identity.rs`, vectors in `test-vectors/identity_vectors.json`). The
 server stores the signature with the signer and hands both back with the signer's published
 keys. It checks only that the signature is well formed. The recipient verifies it against the
 key it pinned for that owner.
@@ -902,8 +897,45 @@ with `POST /projects/:id/key-rotation`.
 
 The new key becomes canonical and every older key is retired. Members keep retired keys to read
 what was written under them, since values are not re-encrypted. Owners also deliver retired keys
-to members who join later. Clients never make a retired key canonical again. A request made while
-another is outstanding only raises a counter, so the owner that serves it rotates once for both.
+to members who join later (on invite and via `GET /project-keys/missing`). Clients never make a
+retired key canonical again. A request made while another is outstanding only raises a counter,
+so the owner that serves it rotates once for both.
+
+#### Client sync round ordering, rescoping and pruning
+
+Each sync round in `SyncEngine` follows this order:
+
+1. **Local diff first.** When no snapshot reset is pending, local edits are diffed into the
+   outbox and persisted before any network request (including key hydration), so offline edits
+   keep their original HLC stamps and count as pending immediately.
+2. **Pull before push.** Pulling before pushing brings in remote scope moves, membership changes,
+   revocations and rotated keys first, so queued outbox ops are sealed under each entity's
+   current scope (preventing an offline device from pushing a stale `scope: null` edit that the
+   server would read as moving a shared entity back to personal) and queued ops for left or
+   removed projects are dropped before upload.
+3. **Rescoping timestamps.** First-time sharing (`rescopeProject`) re-writes unchanged fields at
+   `successorHlc` so concurrent offline edits still win. Moving an entity across scopes stamps
+   its re-written fields from the current clock so they beat any earlier revocation tombstone a
+   collaborator may hold from a project they previously left. If a winning remote protocol-7
+   field arrives under a wire scope that no longer matches the entity's current merged scope
+   (personal→shared, shared→personal, or project A→project B), a device with write permission
+   and the target scope's key re-seals that field under the current scope so all devices and
+   members in the target scope converge.
+4. **Left-project and locked-op pruning.** Membership checks read `user_id` and `project_id` from
+   the underlying LWW fields (including tombstoned `project_member` rows the server writes on
+   leave/removal) so queued ops for left projects are discarded and undone from a snapshot.
+   Before a snapshot reset clears local entity state (e.g. on `410 cursor_expired`), the engine
+   preserves each queued op's pre-reset project scope so offline edits and comments targeting a
+   left project whose keys are no longer held are still dropped rather than leaking into personal
+   scope; queued child ops whose parent is tombstoned or unmappable are dropped as well. During
+   push, parent entities go before scope-linked child entities, and any child op linking to an
+   entity refused for good in the same push is deferred until after the undo snapshot so a
+   rejected scope move cannot leak a child op into the wrong scope. What was deferred and is
+   still valid (its parent is there after the undo) goes out in the same round, so a commenter's
+   comment is not held back by an edit the server refused. Edits made while the undo snapshot
+   loads are diffed before the app's data is rebuilt, so the undo never takes them with it.
+   Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
+   the op's timestamp are pruned rather than kept indefinitely.
 
 ### Key trust
 
@@ -912,7 +944,7 @@ Apart from the owners' signatures, none of that is authenticated. So the client 
 within what the user did, and records those decisions in its own encrypted state.
 
 The state is fields of one `preference` entity, encrypted under the DEK and synced across the
-user's devices, so the server cannot forge it (`packages/client-core/src/trust.ts`). Each fact is
+user's devices, so the server cannot forge it (`crates/atlas-client/src/trust.rs`). Each fact is
 its own field, so two devices recording different facts never overwrite each other, and the
 field's encryption binds the value to its name.
 
@@ -945,7 +977,7 @@ device that never receives the entity loads keys as an upgraded account used to,
 plaintext as old-client content. Closing that needs the facts in key material the server must hand
 over, which is not done yet.
 
-Loading a sealed key follows these rules (`projectKeys.ts`):
+Loading a sealed key follows these rules (`project_keys.rs`):
 
 - Anyone can seal a key to the user's public key, so a sealed key loads only with its owner's
   signature under the key pinned for that owner, and only for a project whose invite the user
@@ -973,7 +1005,7 @@ holds only for those exact keys. If a key changes, the dialog shows a warning in
 
 #### Sharing flow
 
-The share dialog (`ShareDialog.tsx`) ties this together:
+The share dialog ties this together:
 
 - The first share mints the project's key and re-encrypts the project under it. Each invitee then
   gets it sealed to their public key.
@@ -1017,7 +1049,7 @@ chunked (current)                        single-shot (older clients; still read)
 then per chunk: ciphertext || 16-byte tag
 ```
 
-Chunked blobs follow the STREAM construction (`crypto/blob.ts`): 64 KiB chunks, where chunk `i`
+Chunked blobs follow the STREAM construction (`crypto/blob.rs`): 64 KiB chunks, where chunk `i`
 uses the nonce `prefix || u32(i)` and authenticates the header plus a flag marking the final
 chunk. A client can encrypt, upload, download and decrypt without holding the whole file, and
 truncated, reordered or appended chunks fail to decrypt.
@@ -1060,21 +1092,10 @@ must not come back when it does.
 
 #### On the client
 
-The upload queue (`packages/client-core/src/attachments.ts`) is durable and local to the device,
-and never a syncable field:
-
-- It encrypts when a file is queued and uploads the blob first, one at a time.
-- After the first settled upload attempt it releases the metadata op to the ordinary sync outbox.
-- Terminal answers (400, 404, 405, 409, 413, and 403 with a live task) mark the entry failed.
-  Transient ones back off exponentially.
-- An uploaded blob keeps its `stored` entry until the server acknowledged the metadata, and is
-  uploaded again if the last upload is older than `BLOB_REFRESH_MS`, because the server collects
-  unreferenced blobs after a grace period of at least a day.
-
-A file is read in ranges and encrypted as it is read. On the web the ciphertext waits as a `Blob`
-in IndexedDB, outside the JS heap, and `fetch` streams it as the request body. On Android and iOS
-it waits in SQLite and goes up from one buffer, since React Native cannot stream a request body.
-Downloads are decrypted chunk by chunk and the hash is checked again.
+The client core encrypts and decrypts a blob in chunks (`crates/atlas-client/src/crypto/blob.rs`, `dart/atlas_client/lib/crypto/blob.dart`),
+checking the hash again after a download. Queueing uploads, retrying them and keeping a blob alive
+until its metadata op is acknowledged are the app's; the server collects an unreferenced blob after
+a grace period of at least a day, so an app re-uploads one whose metadata waited longer.
 
 ### Recovery
 
@@ -1095,7 +1116,7 @@ sealed to, so the old phrase stops working at once.
 
 Every public-key step has a post-quantum half, so recording today's traffic does not let a future
 quantum computer open it ([ADR 0007](decisions/0007-hybrid-post-quantum-keys.md)). Formats are
-pinned by `test-vectors/pq_vectors.json`, which the TypeScript and Rust clients both assert.
+pinned by `test-vectors/pq_vectors.json`, which the Rust and Dart tests both assert.
 
 | Key                          | Derived from                                                | Use                                                               |
 | ---------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -1124,43 +1145,12 @@ is stored.
 
 ### Key storage on the client
 
-On Android and iOS the unlocked key set lives in the OS keychain with the session. The browser
-and desktop builds keep it as follows (`apps/mobile/src/auth/webKeyStore.ts`).
-
-- Browser: the DEK, private key and signing key are stored only AES-GCM-wrapped under a
-  non-extractable WebCrypto key kept in IndexedDB, and every tab of the origin shares that
-  wrapping key. This keeps the plain keys out of `localStorage`, but it is not protection at
-  rest. The browser stores the wrapping key's bytes in the same profile, so a copy of the profile
-  holds both, and script on the origin can unwrap the keys. The synced data itself sits
-  unencrypted in IndexedDB regardless.
-- Desktop: the key set is sealed with the OS key store through the preload's
-  `atlasDesktop.safeStorage` (macOS Keychain, Windows DPAPI, Secret Service or KWallet on Linux),
-  so a copy of the profile alone does not open it. Script in the app can still ask the bridge to
-  open the keys. Where the bridge answers null, for example Linux without a keyring, the browser
-  wrap is used.
-- Without WebCrypto (`crypto.subtle` exists only in secure contexts) or IndexedDB there is no
-  wrapping key. `seal` answers null, the keys stay in memory, and the app asks for the password
-  after a reload.
-
-The sealed format has two versions: version 1 is AES-GCM under the browser wrapping key over the
-`SessionKeys` JSON with the user id as associated data, and version 2 is the OS key store over
-`{user, keys}`. A session stored before wrapping existed is wrapped on its first read. A key set
-sealed by the browser wrap is sealed again with the OS key store when next saved, or right after
-loading (`session.web.ts`).
-
-### Sealed local stores
-
-The persistent op log holds what the store merged, values already decrypted. A client that
-locks, such as a password manager, must not leave them readable on disk while locked, so
-client-core offers `sealPersistence(inner, key)` (`packages/client-core/src/sealedPersistence.ts`):
-any backend (SQLite, IndexedDB, memory) with each `set` op's value, and each stored bootstrap
-repair's, kept as a v2 field envelope under `key` with the key id `local-v1` (never a wire key id,
-and bound to its entity, field and scope like a wire envelope). Op ids, entities, entity ids, field
-names, clocks and the cursor stay as they are: the metadata the server sees anyway. The key comes
-from `deriveLocalStoreKey(appKey, userId)` (HKDF-SHA256, info `atlas-local-store-v1`), so it is
-held only while the app key is, and a locked client cannot read its own store. A store that does
-not open under the key (another key, tampering, or written unsealed) fails to load with
-`SealedStoreError`; the client starts it over. Attachment queue rows are not sealed.
+The client core never writes the unlocked key set (the DEK, the private and signing keys) to
+disk. It hands it to the app with the session, and the app keeps it. An app should keep it in the
+platform's key store where there is one (the Android Keystore, the desktop's Secret Service) and
+in a browser wrapped under a non-extractable WebCrypto key. That keeps the plain keys out of web
+storage, but it is not protection at rest from script running in the page. Each app's
+SECURITY.md says what it does; Atlas Todo's is in its `SECURITY.md` and `spec/sync.md` (SY-A-17).
 
 ## What stays readable
 

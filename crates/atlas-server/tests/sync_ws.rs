@@ -666,3 +666,80 @@ async fn the_server_pings_an_idle_socket() {
         "an idle socket is pinged, keeping proxies from timing it out"
     );
 }
+
+#[tokio::test]
+async fn api_token_session_connects_over_websocket() {
+    let state = make_state().await;
+    let addr = spawn_server(&state).await;
+    let control = app(state.clone());
+    let token = signup(&control).await;
+
+    let token_id = Uuid::new_v4();
+    let auth_secret = format!(
+        "{:032x}{:032x}",
+        Uuid::new_v4().as_u128(),
+        Uuid::new_v4().as_u128()
+    );
+    let wrapped = json!({ "iv": "A".repeat(16), "ct": "A".repeat(64) });
+    let (status, body) = http(
+        &control,
+        "POST",
+        "/auth/api-tokens",
+        Some(&token),
+        json!({
+            "id": token_id,
+            "name": "ws-client",
+            "auth": auth_secret,
+            "wrapped_dek": wrapped,
+            "wrapped_private_key": wrapped,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+
+    let (status, session) = http(
+        &control,
+        "POST",
+        "/auth/api-token/session",
+        None,
+        json!({ "token_id": token_id, "auth": auth_secret }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session:?}");
+    let pat_access = session["access_token"].as_str().unwrap();
+
+    // Open a WebSocket with the API-token access token and verify live delivery works.
+    let mut ws = connect(addr, &control, pat_access, 0).await;
+    assert!(next_payload(&mut ws, 5).await.is_some(), "initial backfill");
+
+    let tid = Uuid::now_v7();
+    let (status, _) = http(
+        &control,
+        "POST",
+        "/sync/push",
+        Some(&token),
+        json!({ "operations": [set_op(tid, "title", json!("pat-live"), 1000)] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        wait_for_field(&mut ws, "title", "pat-live").await,
+        "API-token WebSocket receives live ops"
+    );
+
+    // Revoking the API token refuses further WebSocket handshakes with its access token.
+    let earlier = ticket(&control, pat_access).await;
+    let (status, _) = http(
+        &control,
+        "DELETE",
+        &format!("/auth/api-tokens/{token_id}"),
+        Some(&token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        url_handshake_status(ws_url(addr, &earlier, 0)).await,
+        Some(401)
+    );
+}

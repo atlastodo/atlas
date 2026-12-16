@@ -10,6 +10,8 @@ use crate::crypto::{is_ml_dsa65_public_key, is_xwing_public_key, pq_fingerprint}
 use crate::store::Store;
 
 pub const KEY_TRUST_ID: &str = "00000000-0000-4000-8000-00000000e2ee";
+pub const KEY_TRUST_UUID: uuid::Uuid =
+    uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_e2ee);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedIdentity {

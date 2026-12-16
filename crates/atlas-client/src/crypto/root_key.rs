@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     decrypt_aes_gcm, encrypt_aes_gcm_with_iv, from_hex32, hkdf32, json_aad, random_bytes,
-    x25519_public_key, xwing_open, xwing_public_key, xwing_seal_with, CryptoError, CryptoResult,
-    EncryptedPayload,
+    x25519_public_key, x25519_shared, xwing_open, xwing_public_key, xwing_seal_with, CryptoError,
+    CryptoResult, EncryptedPayload,
 };
 
 pub const TODO_APP: &str = "todo";
@@ -129,10 +129,9 @@ pub fn seal_root_key(
 ) -> CryptoResult<RootKeyWrap> {
     let ephemeral: [u8; 32] = random_bytes();
     let recipient = from_hex32(recovery_public_hex)?;
-    let shared = x25519_dalek::StaticSecret::from(ephemeral)
-        .diffie_hellman(&x25519_dalek::PublicKey::from(recipient));
+    let shared = x25519_shared(&ephemeral, &recipient)?;
     let mut wrap = wrap_with(
-        &seal_key_from(shared.as_bytes()),
+        &seal_key_from(&shared),
         root,
         &sealed_aad(user_id, recovery_public_hex),
         random_bytes(),
@@ -150,11 +149,10 @@ pub fn unseal_root_key(
         .epk
         .as_deref()
         .ok_or_else(|| CryptoError::new("not a sealed root key"))?;
-    let shared = x25519_dalek::StaticSecret::from(*recovery_secret)
-        .diffie_hellman(&x25519_dalek::PublicKey::from(from_hex32(epk)?));
+    let shared = x25519_shared(recovery_secret, &from_hex32(epk)?)?;
     let recipient = x25519_public_key(recovery_secret);
     unwrap_with(
-        &seal_key_from(shared.as_bytes()),
+        &seal_key_from(&shared),
         sealed,
         &sealed_aad(user_id, &recipient),
         "root key",

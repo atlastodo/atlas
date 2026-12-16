@@ -363,7 +363,8 @@ async fn completing_a_rotation_makes_the_new_key_canonical_and_retires_the_rest(
     // The remaining member was told (its own membership row, re-delivered to it alone).
     assert!(own_member_ops(pool, &carol, &pid).await > carol_rows_before);
 
-    // Carol still lacks her own copy of the new key; a new member lacks it and the retired key Alice
+    // Carol still lacks her own copy of the new key; a pending invitee needs only the canonical
+    // key (not retired history) until they accept. Once active, they also get the retired key Alice
     // holds, canonical first. Key 9, which Alice never held, she cannot deliver.
     ok(
         &router,
@@ -371,6 +372,18 @@ async fn completing_a_rotation_makes_the_new_key_canonical_and_retires_the_rest(
         &format!("/projects/{pid}/members"),
         &alice,
         json!({ "email": dave.email, "role": "editor" }),
+    )
+    .await;
+    assert_eq!(
+        missing(&router, &alice).await,
+        vec![(carol.id.clone(), key_id(2)), (dave.id.clone(), key_id(2)),]
+    );
+    ok(
+        &router,
+        "POST",
+        &format!("/projects/{pid}/accept"),
+        &dave,
+        json!({}),
     )
     .await;
     let list = missing(&router, &alice).await;
@@ -457,6 +470,12 @@ async fn a_rotation_is_completed_once_by_an_owner_holding_the_key() {
         assert_eq!(status, StatusCode::CONFLICT, "request {request}");
     }
 
+    let (status, _) = complete(&router, &alice, &pid, &key_id(1), 1).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "completing a rotation with the current canonical key is refused"
+    );
     let (status, _) = complete(&router, &alice, &pid, &key_id(2), 1).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // Once it is done, another key is refused again, and a late completion loses: the first key
@@ -473,9 +492,11 @@ async fn a_rotation_is_completed_once_by_an_owner_holding_the_key() {
         key_id(2)
     );
 
-    // A retired key never becomes canonical again.
+    // Neither a retired key nor the already-canonical rotated key can complete the next rotation.
     remove(&router, &alice, &pid, &carol).await;
     let (status, _) = complete(&router, &alice, &pid, &key_id(1), 2).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = complete(&router, &alice, &pid, &key_id(2), 2).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
