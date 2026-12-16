@@ -202,7 +202,7 @@ the full suite. Pull requests from forks need no secrets, so they get the same c
 | -------------- | ----------------------------------------------------------------------------- |
 | Lint           | devenv.lock against flake.lock                                                |
 | Lint (Rust)    | `cargo fmt --check`, clippy with `-D warnings`                                |
-| MSRV           | `cargo check` on the minimum Rust version (1.94)                              |
+| MSRV           | `cargo check` on the minimum Rust version (1.95)                              |
 | Test (Rust)    | `cargo nextest run --workspace` against PostgreSQL 16                         |
 | Core binaries  | the client core for Android, Linux and the web (`scripts/build-core-binaries.sh`) |
 | Test (Dart)    | `dart/test.sh`: format, analyze and test the Dart packages                    |
