@@ -454,6 +454,15 @@ class SharingService {
       await api.inviteMember(projectId, addr, role, preview: await sealInvitePreview(key.pek, key.keyId, projectId, preview)),
     );
     await _deliver(projectId, member.userId, published, key);
+    // Deliver retired keys too so the new member can open pre-rotation project content.
+    for (final (pid, kid, pek) in keyring.projectKeys.toList()) {
+      if (pid != projectId || kid == key.keyId) continue;
+      try {
+        await _deliver(projectId, member.userId, published, (pek: pek, keyId: kid));
+      } on Object {
+        // Retried by deliverMissingKeys() on a later round.
+      }
+    }
     // The membership rows arrive with the next pull; then the project counts as shared and its
     // content is re-written under the project key.
     await engine.sync();
@@ -490,6 +499,37 @@ class SharingService {
     await engine.sync();
   }
 
+  /// Delivers any canonical or retired project keys this owner holds to pinned members the server
+  /// reports are missing them (`GET /project-keys/missing`). Returns how many keys were delivered.
+  Future<int> deliverMissingKeys() async {
+    if (readOnly || session.signingKey == null) return 0;
+    final List<Map> missing;
+    try {
+      missing = await api.listMissingProjectKeys();
+    } on ApiError catch (e) {
+      if (e.status == 404) return 0;
+      rethrow;
+    }
+    var sent = 0;
+    for (final row in missing) {
+      final pid = row['project_id'] as String?;
+      final uid = row['user_id'] as String?;
+      final kid = row['key_id'] as String?;
+      if (pid == null || uid == null || kid == null || uid == userId) continue;
+      final pek = keyring.projectKey(pid, kid);
+      if (pek == null) continue;
+      final pinned = trust.pin(pid, uid);
+      if (pinned == null) continue;
+      try {
+        await _deliver(pid, uid, {...row, 'public_key': pinned}, (pek: pek, keyId: kid));
+        sent++;
+      } on Object {
+        // Key mismatch or transient failure: retried on a later round.
+      }
+    }
+    return sent;
+  }
+
   /// SH-5: the rotations the server asks of this owner: a new key, delivered to every remaining
   /// member whose key is pinned, then made canonical; the old keys retire (still read, never
   /// written). Returns the projects rotated.
@@ -497,7 +537,14 @@ class SharingService {
     final done = <String>[];
     final signing = session.signingKey;
     if (signing == null) return done;
-    for (final r in await api.listKeyRotations()) {
+    final List<Map> rotations;
+    try {
+      rotations = await api.listKeyRotations();
+    } on ApiError catch (e) {
+      if (e.status == 404) return done;
+      rethrow;
+    }
+    for (final r in rotations) {
       final pid = r['project_id'] as String;
       if (projectId != null && pid != projectId) continue;
       final pek = generateKey();

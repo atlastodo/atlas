@@ -410,6 +410,10 @@ class AtlasApi {
   /// Projects this account owns whose key must be rotated (`{project_id, request}`).
   Future<List<Map>> listKeyRotations() async => [for (final r in (await request<List>('GET', '/project-keys/rotations'))) r as Map];
 
+  /// Active/pending members of projects this account owns who lack a wrapped copy of a canonical
+  /// or retired project key (`{project_id, user_id, key_id, public_key, kem_public_key, pq_signing_public_key}`).
+  Future<List<Map>> listMissingProjectKeys() async => [for (final m in (await request<List>('GET', '/project-keys/missing'))) m as Map];
+
   /// 409 `rotation_not_pending` when another owner rotated first.
   Future<void> completeKeyRotation(String projectId, String keyId, int request_) =>
       request<Object?>('POST', '/projects/$projectId/key-rotation', {'key_id': keyId, 'request': request_});

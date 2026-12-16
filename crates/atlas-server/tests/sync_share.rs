@@ -2488,3 +2488,77 @@ async fn commenter_cannot_hijack_unmigrated_legacy_task_with_contribute() {
         StatusCode::FORBIDDEN
     );
 }
+
+/// Leaving or being removed from project P1 records `revoked_entities` for its sealed items so
+/// that if the owner later moves one of those items (e.g. through personal scope) into project P2
+/// and the former member joins P2, accept backfill delivers the item instead of skipping it as
+/// `held_elsewhere` under P1.
+#[tokio::test]
+async fn removed_member_receives_task_moved_to_another_project_they_join() {
+    let state = make_state().await;
+    let control = app(state.clone());
+    let alice = new_user(&control).await;
+    let bob = new_user(&control).await;
+    let p1 = Uuid::now_v7().to_string();
+    let p2 = Uuid::now_v7().to_string();
+    let tid = Uuid::now_v7().to_string();
+
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![
+                project_op(&p1, "name", json!("P1"), 100),
+                project_op(&p2, "name", json!("P2"), 100),
+                item(&tid, &p1, "title", json!("Moving task"), 150),
+            ],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    invite_and_accept(&control, &alice, &bob, &p1, "editor").await;
+    let bob_p1 = partition_ops(&control, &bob).await;
+    assert_eq!(
+        visible_value(&bob_p1, &tid, "title"),
+        Some(json!("Moving task"))
+    );
+
+    // Bob is removed from P1.
+    let (status, _) = http(
+        &control,
+        "DELETE",
+        &format!("/projects/{p1}/members/{}", bob.id),
+        Some(&alice.token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Alice moves the task from P1 -> personal -> P2, then invites Bob to P2.
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![personal(&tid, "title", json!("Moving task"), 250)],
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        push(
+            &control,
+            &alice.token,
+            vec![item(&tid, &p2, "title", json!("Now in P2"), 350)],
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    invite_and_accept(&control, &alice, &bob, &p2, "editor").await;
+    let bob_p2 = partition_ops(&control, &bob).await;
+    assert_eq!(
+        visible_value(&bob_p2, &tid, "title"),
+        Some(json!("Now in P2"))
+    );
+}

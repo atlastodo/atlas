@@ -897,8 +897,45 @@ with `POST /projects/:id/key-rotation`.
 
 The new key becomes canonical and every older key is retired. Members keep retired keys to read
 what was written under them, since values are not re-encrypted. Owners also deliver retired keys
-to members who join later. Clients never make a retired key canonical again. A request made while
-another is outstanding only raises a counter, so the owner that serves it rotates once for both.
+to members who join later (on invite and via `GET /project-keys/missing`). Clients never make a
+retired key canonical again. A request made while another is outstanding only raises a counter,
+so the owner that serves it rotates once for both.
+
+#### Client sync round ordering, rescoping and pruning
+
+Each sync round in `SyncEngine` follows this order:
+
+1. **Local diff first.** When no snapshot reset is pending, local edits are diffed into the
+   outbox and persisted before any network request (including key hydration), so offline edits
+   keep their original HLC stamps and count as pending immediately.
+2. **Pull before push.** Pulling before pushing brings in remote scope moves, membership changes,
+   revocations and rotated keys first, so queued outbox ops are sealed under each entity's
+   current scope (preventing an offline device from pushing a stale `scope: null` edit that the
+   server would read as moving a shared entity back to personal) and queued ops for left or
+   removed projects are dropped before upload.
+3. **Rescoping timestamps.** First-time sharing (`rescopeProject`) re-writes unchanged fields at
+   `successorHlc` so concurrent offline edits still win. Moving an entity across scopes stamps
+   its re-written fields from the current clock so they beat any earlier revocation tombstone a
+   collaborator may hold from a project they previously left. If a winning remote protocol-7
+   field arrives under a wire scope that no longer matches the entity's current merged scope
+   (personal→shared, shared→personal, or project A→project B), a device with write permission
+   and the target scope's key re-seals that field under the current scope so all devices and
+   members in the target scope converge.
+4. **Left-project and locked-op pruning.** Membership checks read `user_id` and `project_id` from
+   the underlying LWW fields (including tombstoned `project_member` rows the server writes on
+   leave/removal) so queued ops for left projects are discarded and undone from a snapshot.
+   Before a snapshot reset clears local entity state (e.g. on `410 cursor_expired`), the engine
+   preserves each queued op's pre-reset project scope so offline edits and comments targeting a
+   left project whose keys are no longer held are still dropped rather than leaking into personal
+   scope; queued child ops whose parent is tombstoned or unmappable are dropped as well. During
+   push, parent entities go before scope-linked child entities, and any child op linking to an
+   entity refused for good in the same push is deferred until after the undo snapshot so a
+   rejected scope move cannot leak a child op into the wrong scope. What was deferred and is
+   still valid (its parent is there after the undo) goes out in the same round, so a commenter's
+   comment is not held back by an edit the server refused. Edits made while the undo snapshot
+   loads are diffed before the app's data is rebuilt, so the undo never takes them with it.
+   Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
+   the op's timestamp are pruned rather than kept indefinitely.
 
 ### Key trust
 
