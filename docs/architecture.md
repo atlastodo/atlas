@@ -937,6 +937,13 @@ Each sync round in `SyncEngine` follows this order:
    Locked ops whose scope is a left project or whose entity already holds a tombstone at or above
    the op's timestamp are pruned rather than kept indefinitely.
 
+`SyncEngine.phase` is `syncing` for every round, including the routine ones that find nothing.
+So an app can tell a round that moves data from a check, the engine also reports
+`transferring`. It turns true (and notifies) the first time in a round that ops go out in a
+push, or that pulled ops change what this device holds (a snapshot page always does). Ops it
+already has, such as its own pushed ops coming back on the next pull, don't count. It turns false
+when the round ends. The engine doesn't decide what an app shows for it.
+
 ### Key trust
 
 The server distributes keys, names canonical keys and lists members with their public keys.
