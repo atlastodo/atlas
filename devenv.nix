@@ -1,27 +1,5 @@
 { pkgs, lib, config, inputs, ... }:
 
-let
-  # sqlx-cli pinned to the sqlx crate's version (Cargo.lock), so `db:migrate` and the server's
-  # embedded migrator agree on the migrations table. nixpkgs has moved on to 0.9.
-  sqlx-cli = pkgs.sqlx-cli.overrideAttrs (final: prev: {
-    version = "0.8.6";
-    src = pkgs.fetchCrate {
-      pname = "sqlx-cli";
-      version = final.version;
-      hash = "sha256-quktEsLQC2w6C4bqxqP4DALsJMEBKNnrxMPKkeMQyOY=";
-    };
-    # buildRustPackage derives these from its arguments, so overriding cargoHash/buildFeatures
-    # through overrideAttrs would not reach them. 0.8.6 has no `sqlx-toml` feature.
-    cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
-      inherit (final) pname version src;
-      hash = "sha256-YC79O881ESziFDU9ipe94CWxiQ51K+dbax3MOlbFaec=";
-    };
-    cargoBuildFeatures = [ "native-tls" "postgres" "completions" ];
-    # Upstream's own tests import the sqlite driver, which this Postgres-only build leaves out.
-    doCheck = false;
-  });
-
-in
 {
   # ---------------------------------------------------------------------------
   # Atlas core development environment.
@@ -100,6 +78,8 @@ in
   packages = with pkgs; [
     git
     # Rust dev tooling
+    # db:migrate, db:reset: nixpkgs' version, which must stay on the server's sqlx minor (Cargo.lock)
+    # so the two agree on the migrations table.
     sqlx-cli
     cargo-watch
     cargo-nextest
