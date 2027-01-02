@@ -253,6 +253,18 @@ class SyncEngine with Listeners {
 
   SyncPhase phase = SyncPhase.idle;
   Object? lastError;
+
+  /// Whether this round moves data: true (with a notify) once ops go out in a push or pulled ops
+  /// change what this device holds; false again when the round ends. A round that only checks
+  /// leaves it false. See docs/architecture.md (Client sync round ordering).
+  bool transferring = false;
+
+  void _transfer() {
+    if (transferring) return;
+    transferring = true;
+    notifyListeners();
+  }
+
   DateTime? lastSynced;
 
   /// Values no held key opened (shared projects whose key has not arrived).
@@ -744,6 +756,7 @@ class SyncEngine with Listeners {
       wire = keepWire;
     }
     try {
+      _transfer();
       await api.push(wire);
       final sent = ops.toSet();
       state.outbox.removeWhere(sent.contains);
@@ -1156,6 +1169,7 @@ class SyncEngine with Listeners {
         legacyOpen: stagedLegacyOpen(),
       );
       changed |= _apply(decoded, entities: stagedEntities, clock: stagedClock, setWins: stagedWins);
+      if (changed) _transfer();
       final have = {for (final o in stagedLocked) o['id']};
       stagedLocked.addAll(report.locked.where((o) => !have.contains(o['id'])));
       cursor = page['cursor'] as int? ?? cursor;
@@ -1186,6 +1200,7 @@ class SyncEngine with Listeners {
       final ops = page['operations'] as List;
       final report = DecodeReport();
       changed |= _apply(await codec.decode(ops, keyring, kindOf: kindOf, report: report, legacyOpen: legacyOpen));
+      if (changed) _transfer();
       _keepLocked(report);
       final cursor = page['cursor'] as int;
       final moved = cursor != state.cursor;
@@ -1295,6 +1310,7 @@ class SyncEngine with Listeners {
       lastError = e;
       atlasLog('sync failed: $e\n$st');
     }
+    transferring = false;
     notifyListeners();
     return (phase: phase, error: lastError);
   }

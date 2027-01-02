@@ -62,7 +62,6 @@ db:migrate             # apply the migrations
 dev                    # the server on :8080 with live reload (the API; a web app with STATIC_DIR)
 ```
 
-- The first `devenv shell` builds sqlx-cli from source, which takes about a minute.
 - devenv starts PostgreSQL on a free port and derives `DATABASE_URL` and `TEST_DATABASE_URL`
   from it. Keep database settings out of `.env`: devenv loads it and it would override them.
   The dev database is `atlas_dev`, the test database is `atlas_test`, and the user and password
@@ -202,7 +201,7 @@ the full suite. Pull requests from forks need no secrets, so they get the same c
 | -------------- | ----------------------------------------------------------------------------- |
 | Lint           | devenv.lock against flake.lock                                                |
 | Lint (Rust)    | `cargo fmt --check`, clippy with `-D warnings`                                |
-| MSRV           | `cargo check` on the minimum Rust version (1.94)                              |
+| MSRV           | `cargo check` on the minimum Rust version (1.95)                              |
 | Test (Rust)    | `cargo nextest run --workspace` against PostgreSQL 16                         |
 | Core binaries  | the client core for Android, Linux and the web (`scripts/build-core-binaries.sh`) |
 | Test (Dart)    | `dart/test.sh`: format, analyze and test the Dart packages                    |
